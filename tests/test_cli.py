@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -180,3 +181,73 @@ def test_gateway_env_file_resolution(tmp_path, monkeypatch) -> None:
     assert settings_from_args(build_parser().parse_args([])).port == 9666
     with pytest.raises(FileNotFoundError):
         resolve_env_file("missing.env")
+
+
+def test_starter_env_lists_every_setting_with_its_default(tmp_path, monkeypatch) -> None:
+    from kiro_acp.gateway.config import ENV_EXAMPLES, ENV_SECTIONS, Settings, starter_env
+
+    for name in list(os.environ):
+        if name.startswith("KIRO_GATEWAY_"):
+            monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)
+    listed = [name for _, names in ENV_SECTIONS for name in names]
+    assert sorted(listed) == sorted(Settings.model_fields)  # none missing, none twice
+
+    text = starter_env(api_key="secret-key")
+    assert "KIRO_GATEWAY_API_KEY=secret-key" in text.splitlines()
+    assert "\n# --- Other" not in text
+    # As written, only the key differs from the defaults.
+    path = tmp_path / "starter.env"
+    path.write_text(text)
+    defaults = Settings(_env_file=None)
+    assert Settings(_env_file=str(path)).model_dump() == {
+        **defaults.model_dump(),
+        "api_key": "secret-key",
+    }
+    # Uncommenting every default line still parses and changes nothing.
+    skip = {f"KIRO_GATEWAY_{name.upper()}" for name in ENV_EXAMPLES}
+    lines = [
+        line[1:]
+        if line.startswith("#KIRO_GATEWAY_") and line.split("=")[0][1:] not in skip
+        else line
+        for line in text.splitlines()
+    ]
+    path.write_text("\n".join(lines) + "\n")
+    assert Settings(_env_file=str(path)).model_dump() == {
+        **defaults.model_dump(),
+        "api_key": "secret-key",
+    }
+    # Uncommenting the examples parses too.
+    path.write_text(
+        "\n".join(
+            line.removeprefix("#")
+            for line in text.splitlines()
+            if "KIRO_GATEWAY_" in line and "=" in line
+        )
+        + "\n"
+    )
+    examples = Settings(_env_file=str(path))
+    assert examples.allowed_workspaces == ["~/code/*"]
+    assert examples.model_aliases == {"gpt-4*": "gpt-5.6-terra"}
+
+
+def test_gateway_init_env(tmp_path, monkeypatch, capsys) -> None:
+    from kiro_acp.gateway.main import main as gateway_main
+
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "conf" / "gw.env"
+    assert gateway_main(["--init-env", str(target)]) == 0
+    out = capsys.readouterr().out
+    assert f"wrote {target}" in out and f"--env-file {target}" in out
+    assert target.stat().st_mode & 0o777 == 0o600
+    first = target.read_text()
+    key = next(line for line in first.splitlines() if line.startswith("KIRO_GATEWAY_API_KEY="))
+    assert len(key.split("=", 1)[1]) >= 32
+    assert key.split("=", 1)[1] not in out
+
+    assert gateway_main(["--init-env", str(target)]) == 2  # never overwrites
+    assert "already exists" in capsys.readouterr().err
+    assert target.read_text() == first
+
+    assert gateway_main(["--init-env", "-"]) == 0
+    assert "KIRO_GATEWAY_PORT=8000" in capsys.readouterr().out

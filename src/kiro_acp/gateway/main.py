@@ -11,7 +11,10 @@ import uvicorn
 
 from kiro_acp import __version__
 from kiro_acp.gateway.app import create_app
-from kiro_acp.gateway.config import Settings
+from kiro_acp.gateway.config import Settings, starter_env
+
+USER_ENV_FILE_DISPLAY = "~/.config/kiro-gateway/.env"
+USER_ENV_FILE = os.path.expanduser(USER_ENV_FILE_DISPLAY)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -61,6 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="print a launchd plist / systemd unit that runs this gateway with an env file, and exit",
     )
     parser.add_argument(
+        "--init-env",
+        nargs="?",
+        const=USER_ENV_FILE,
+        metavar="PATH",
+        help="write a commented starter env file listing every setting with its default, and "
+        f"exit (default path: {USER_ENV_FILE_DISPLAY}; '-' prints it instead). "
+        "An existing file is never overwritten",
+    )
+    parser.add_argument(
         "--env-file",
         default=None,
         help="env file with KIRO_GATEWAY_* settings (default: .env in the current directory, "
@@ -69,7 +81,40 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-DEFAULT_ENV_FILES = (".env", os.path.expanduser("~/.config/kiro-gateway/.env"))
+DEFAULT_ENV_FILES = (".env", USER_ENV_FILE)
+
+
+def init_env(target: str) -> int:
+    """Write the starter env file to ``target`` (``-`` = stdout); never overwrites."""
+    import secrets
+
+    content = starter_env(api_key=secrets.token_urlsafe(32))
+    if target == "-":
+        print(content, end="")
+        return 0
+    path = os.path.abspath(os.path.expanduser(target))
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # O_EXCL: fail instead of replacing a file that already holds someone's settings.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        print(
+            f"{path} already exists; not overwriting it. Name another path, or use "
+            "'--init-env -' to print the starter file.",
+            file=sys.stderr,
+        )
+        return 2
+    except OSError as error:
+        print(f"cannot write {path}: {error}", file=sys.stderr)
+        return 2
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    print(f"wrote {path}")
+    print("A random KIRO_GATEWAY_API_KEY was generated; clients send it as their API key.")
+    print("Review KIRO_GATEWAY_WORKSPACE and KIRO_GATEWAY_ALLOWED_WORKSPACES before starting.")
+    if path not in {os.path.abspath(candidate) for candidate in DEFAULT_ENV_FILES}:
+        print(f"Start the gateway with: kiro-gateway --env-file {path}")
+    return 0
 
 
 def resolve_env_file(explicit: str | None) -> str | None:
@@ -160,6 +205,8 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.init_env:
+        return init_env(args.init_env)
     if args.print_service:
         print(
             service_definition(

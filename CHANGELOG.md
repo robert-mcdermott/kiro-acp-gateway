@@ -4,7 +4,10 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.3] - 2026-12-03
+## [0.2.0] - 2026-12-03
+
+First release since 0.1.2. Version 0.1.3 was set in the source for the compatibility pass
+below but never tagged; this release contains it.
 
 Compatibility pass against kiro-cli 3.8.1 and Codex CLI 0.172 (the project was last
 verified with kiro-cli 2.22 and Codex 0.154). Details of what Kiro changed are in
@@ -44,8 +47,15 @@ verified with kiro-cli 2.22 and Codex 0.154). Details of what Kiro changed are i
 - `/v1/models` entries carry `kiro.rate_multiplier`, `kiro.effort_levels`, and
   `kiro.default_effort` (v3 engine); `kiro-acp models` prints the same.
 
+- `kiro-gateway --init-env [PATH]` writes a starter env file: every setting with its
+  description and default (commented out) and a generated API key. It defaults to
+  `~/.config/kiro-gateway/.env`, prints with `-`, creates the file with mode 0600 and
+  never overwrites an existing one.
+
 ### Changed
 
+- An empty `KIRO_GATEWAY_AGENT`, `KIRO_GATEWAY_EFFORT` or `KIRO_GATEWAY_DEFAULT_MODEL`
+  now means "not set" instead of an empty name.
 - The Codex catalogue template is chosen by its fields instead of a list of Codex model
   names, and the copies no longer inherit the template's upgrade notice or experimental
   tools.
@@ -149,6 +159,7 @@ OpenCode, Collomia, the OpenAI and Anthropic Python SDKs, curl, and plain `reque
   themes, an audit ledger with secret redaction, health endpoint, Docker/Podman image,
   launchd and systemd installers, GitHub Actions CI, and ready-to-use client examples.
 
+[0.2.0]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/robert-mcdermott/kiro-acp-gateway/releases/tag/v0.1.0

@@ -53,14 +53,22 @@ with the notification queue, translating updates into `TurnEvent`s. A turn timeo
 `--model`, `--effort`, `--agent`, and `--trust-all-tools`; `KiroAgent.new_session` applies
 those through ACP instead (`set_config_option` for model and autopilot, `set_mode` for the
 agent). `SessionInfo.from_result` normalizes both engines' ways of advertising models and
-modes. See `KIRO_ACP_NOTES.md` for the observed wire behaviour.
+modes. The v3 engine can answer `session/new` with only the current model and send the
+full list in a `config_option_update` a moment later, so a later list replaces an earlier
+one and `set_model` waits briefly for it before calling a model unknown. Effort is set
+through the `effortLevel` config option on v3 and a Kiro command on v2; a level the model
+lacks becomes the nearest one it offers (`nearest_effort`). See `KIRO_ACP_NOTES.md` for the observed wire behaviour.
 
 ## Gateway data flow
 
 1. A protocol adapter validates the HTTP body and builds a `Conversation`
    (system text, `Message`s with text/image/tool-call/tool-result parts, `ToolDef`s,
-   tool choice, JSON-output request, effort).
-2. `KiroBackend.resolve_model` maps the requested model to a Kiro model id.
+   tool choice, JSON-output request, effort). `system` / `developer` messages before the
+   first assistant turn become the system text; later ones stay in sequence as messages
+   (`add_instruction`), so the conversation prefix a client resends never changes.
+2. `KiroBackend.resolve_model` maps the requested model to a Kiro model id: configured
+   aliases, then the normalised name (`normalize_model_name` strips provider prefixes,
+   dates and suffixes), then a model of the same family (`family_match`), then the default.
 3. `KiroBackend.run` acquires a session:
    - **affinity**: hash the conversation prefix up to and including the last assistant
      message; if a pooled session finished its last turn with that fingerprint (and the
