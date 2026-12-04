@@ -441,6 +441,10 @@ class KiroBackend:
         if requested.lower() in ("kiro", "default", "auto", "claude-auto"):
             return await self.default_model()
         if self.settings.model_fallback:
+            relative = family_match(normalized, ids)
+            if relative:
+                LOG.info("Model %r not available; using %r (same family)", requested, relative)
+                return relative
             fallback = await self.default_model()
             LOG.info("Model %r not available; using %r", requested, fallback)
             return fallback
@@ -876,6 +880,8 @@ class KiroBackend:
                 "model": session.model_id,
                 "workspace": pooled.workspace,
             }
+            if session.effort:
+                kiro_meta["effort"] = session.effort
             if session.effort_error:
                 kiro_meta["effort_warning"] = session.effort_error
             if opts.mcp_servers:
@@ -1077,6 +1083,10 @@ class KiroBackend:
             "workspace": pooled.workspace,
             "tool_mode": "mcp",
         }
+        if session.effort:
+            kiro_meta["effort"] = session.effort
+        if session.effort_error:
+            kiro_meta["effort_warning"] = session.effort_error
         if self.audit.enabled:
             kiro_meta["audit"] = f"/v1/kiro/sessions/{session.session_id}/audit"
         limiter = StreamLimiter(
@@ -1115,11 +1125,20 @@ class KiroBackend:
                 for m in new_messages
                 if m.role in ("user", "tool") and m.text().strip()
             )
+            # Instructions the client appended after the results (Codex's developer notes).
+            notes = "".join(
+                f"\n\n[{'Developer' if m.name == 'developer' else 'System'} message]: "
+                f"{m.text().strip()}"
+                for m in new_messages
+                if m.role == "system" and m.text().strip()
+            )
             delivered = 0
             for result in results:
                 content = result.content
-                if extra_text and result is results[-1]:
-                    content += f"\n\n[User message]: {extra_text}"
+                if result is results[-1]:
+                    content += notes
+                    if extra_text:
+                        content += f"\n\n[User message]: {extra_text}"
                 images = [
                     {"data": img.data_base64, "mimeType": img.mime_type} for img in result.images
                 ]
@@ -1681,16 +1700,61 @@ def merge_metadata(target: JSON, data: JSON) -> None:
             target[key] = value
 
 
-def normalize_model_name(name: str) -> str:
-    """``claude-sonnet-4-5-20250929`` -> ``claude-sonnet-4.5``; ``claude-opus-4-8-latest`` -> ``claude-opus-4.8``."""
-    import re
+_MODEL_PREFIX_RE = re.compile(r"^kiro[-:]")
+_VENDOR_PREFIX_RE = re.compile(r"^(?:[a-z]+\.){1,3}(?=[a-z])")
+_MODEL_SUFFIX_RES = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"-v\d+(?::\d+)?$",  # Bedrock revision: -v1:0
+        r"[-:]thinking$",
+        r"-\d{8}$",  # Anthropic date stamp
+        r"-(?:latest|preview)$",
+        r"@\d+$",  # Vertex revision: @20251101
+    )
+)
 
+
+def normalize_model_name(name: str) -> str:
+    """Reduce the spellings clients use for one model to Kiro's own form.
+
+    ``claude-sonnet-4-5-20250929`` -> ``claude-sonnet-4.5``; ``claude-opus-4-8-latest`` ->
+    ``claude-opus-4.8``; ``anthropic/claude-opus-5-5[1m]`` and
+    ``us.anthropic.claude-opus-5-5-v1:0`` -> ``claude-opus-5.5``.
+    """
     value = name.strip().lower()
+    value = re.sub(r"\[[^\]]*\]$", "", value)  # Claude Code's "[1m]" context suffix
+    value = value.rsplit("/", 1)[-1]  # provider path: anthropic/..., openrouter/openai/...
     # A "kiro-"/"kiro/" prefix lets clients such as Codex see a name outside their own
     # model catalogue (Codex switches to a lite wire format for names it recognizes).
-    value = re.sub(r"^kiro[-/:]", "", value)
-    value = re.sub(r"-(\d{8})$", "", value)
-    value = re.sub(r"-(latest|preview)$", "", value)
-    value = re.sub(r"@\d+$", "", value)
-    value = re.sub(r"(?<=\d)-(?=\d)", ".", value)
-    return value
+    value = _MODEL_PREFIX_RE.sub("", value)
+    value = _VENDOR_PREFIX_RE.sub("", value)  # Bedrock: us.anthropic.claude-...
+    for pattern in _MODEL_SUFFIX_RES:
+        value = pattern.sub("", value)
+    return re.sub(r"(?<=\d)-(?=\d)", ".", value)
+
+
+def _family(normalized: str) -> frozenset[str]:
+    """The purely alphabetic words of a model name: ``claude-3.5-sonnet`` -> {claude, sonnet}."""
+    return frozenset(part for part in re.split(r"[-._:\s]+", normalized) if part.isalpha())
+
+
+def family_match(normalized: str, ids: list[str]) -> str | None:
+    """The first advertised model of the same family as an unavailable one.
+
+    ``claude-opus-4.1`` or ``claude-3-opus`` pick the first ``claude-opus-*`` Kiro lists
+    (it lists the newest first), which beats falling back to a default from another
+    vendor. A bare word such as ``opus`` or ``sonnet`` matches the first model that
+    contains it; names with a version only match their exact family.
+    """
+    wanted = _family(normalized)
+    if not wanted:
+        return None
+    families = [(candidate, _family(normalize_model_name(candidate))) for candidate in ids]
+    for candidate, family in families:
+        if family == wanted:
+            return candidate
+    if not any(char.isdigit() for char in normalized):
+        for candidate, family in families:
+            if wanted <= family:
+                return candidate
+    return None

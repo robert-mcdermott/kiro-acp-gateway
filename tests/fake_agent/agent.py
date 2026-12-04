@@ -37,6 +37,34 @@ from typing import Any
 JSON = dict[str, Any]
 ENGINE = os.environ.get("FAKE_ACP_ENGINE", "v2")
 MODELS = ["claude-opus-4.8", "claude-sonnet-4.6", "gpt-5.6-terra"]
+# kiro-cli 3.x (v3): per-model metadata on the model option, and an ``effortLevel`` option
+# whose values depend on the selected model. ``FAKE_ACP_EFFORT_OPTION=0`` models a 2.x KAS.
+EFFORT_OPTION = os.environ.get("FAKE_ACP_EFFORT_OPTION", "1") != "0"
+MODEL_META = {
+    "claude-opus-4.8": {
+        "rateMultiplier": 2,
+        "hasEffort": True,
+        "effortLevels": ["low", "medium", "high", "xhigh", "max"],
+        "defaultEffortLevel": "medium",
+    },
+    "claude-sonnet-4.6": {
+        "rateMultiplier": 1.3,
+        "hasEffort": True,
+        "effortLevels": ["low", "medium", "high", "xhigh", "max"],
+        "defaultEffortLevel": "high",
+        "isDefaultModel": True,
+    },
+    "gpt-5.6-terra": {"rateMultiplier": 1, "hasEffort": False},
+}
+V2_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# kiro-cli 3.8 (v3) sometimes answers ``session/new`` with only the current model and
+# sends the full catalogue in a ``config_option_update`` right after the result.
+PARTIAL_CATALOGUE = os.environ.get("FAKE_ACP_PARTIAL_CATALOGUE") == "1"
+DESCRIPTIONS = {
+    "claude-opus-4.8": "Claude Opus 4.8 model with 1M context window",
+    "claude-sonnet-4.6": "Claude Sonnet 4.6 model with 1M context window",
+    "gpt-5.6-terra": "OpenAI GPT 5.6 Terra",
+}
 MODES = ["kiro_default", "kiro_planner"]
 
 
@@ -97,6 +125,16 @@ class Agent:
             )
             return
         await self.send({"jsonrpc": "2.0", "id": request_id, "result": result})
+        if method == "session/new" and PARTIAL_CATALOGUE and ENGINE == "v3":
+            session_id = result["sessionId"]
+            await asyncio.sleep(0.2)
+            await self.update(
+                session_id,
+                {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": self.config_options(self.sessions[session_id]),
+                },
+            )
 
     async def dispatch(self, method: str, params: JSON) -> Any:
         if method == "initialize":
@@ -132,7 +170,14 @@ class Agent:
                     a["id"]: a for a in custom if isinstance(a, dict) and a.get("id")
                 },
             }
-            return self.session_result(session_id)
+            result = self.session_result(session_id)
+            if PARTIAL_CATALOGUE and ENGINE == "v3":
+                for option in result["configOptions"]:
+                    if option["id"] == "model":
+                        option["options"] = [
+                            o for o in option["options"] if o["value"] == option["currentValue"]
+                        ]
+            return result
         if method == "session/load":
             session_id = params["sessionId"]
             self.sessions.setdefault(
@@ -174,9 +219,13 @@ class Agent:
             if command.get("command") == "effort":
                 level = str((command.get("args") or {}).get("value", ""))
                 self.commands.append(("effort", level))
-                if level in ("low", "medium", "high", "max"):
-                    return {"text": f"Effort set to {level}"}
-                return {"text": f"invalid value '{level}' for 'output_config.effort'"}
+                if level in V2_EFFORTS:
+                    return {"success": True, "message": f"Effort set to {level}"}
+                return {
+                    "success": False,
+                    "message": f"invalid effort level '{level}'; must be one of: "
+                    + ", ".join(V2_EFFORTS),
+                }
             return {"text": f"unknown command {command.get('command')!r}"}
         if method == "_kiro/session/delete":
             if ENGINE != "v3":
@@ -208,6 +257,11 @@ class Agent:
             config_id, value = params.get("configId"), params.get("value")
             if config_id == "model" and value in MODELS:
                 session["model"] = value
+                session.pop("effort", None)  # the effort option follows the model
+            elif config_id == "effortLevel" and EFFORT_OPTION:
+                # Like KAS: a level the model lacks is ignored, not rejected.
+                if value in MODEL_META.get(session["model"], {}).get("effortLevels", []):
+                    session["effort"] = value
             elif config_id == "mode" and value in self.modes(session):
                 session["mode"] = value
             elif config_id == "autopilot" and value in ("on", "off"):
@@ -229,6 +283,24 @@ class Agent:
         return [*MODES, *session.get("custom_agents", {})]
 
     def config_options(self, session: JSON) -> list[JSON]:
+        options = self.base_config_options(session)
+        levels = MODEL_META.get(session["model"], {}).get("effortLevels")
+        if EFFORT_OPTION and levels:
+            options.insert(
+                2,
+                {
+                    "type": "select",
+                    "id": "effortLevel",
+                    "name": "Effort",
+                    "category": "thought_level",
+                    "currentValue": session.get("effort")
+                    or MODEL_META[session["model"]]["defaultEffortLevel"],
+                    "options": [{"value": level, "name": level} for level in levels],
+                },
+            )
+        return options
+
+    def base_config_options(self, session: JSON) -> list[JSON]:
         return [
             {
                 "type": "select",
@@ -244,7 +316,15 @@ class Agent:
                 "name": "Model",
                 "category": "model",
                 "currentValue": session["model"],
-                "options": [{"value": m, "name": m} for m in MODELS],
+                "options": [
+                    {
+                        "value": m,
+                        "name": m,
+                        "description": DESCRIPTIONS[m],
+                        "_meta": {"kiro": MODEL_META[m]},
+                    }
+                    for m in MODELS
+                ],
             },
             {
                 "type": "select",
@@ -271,7 +351,9 @@ class Agent:
             }
             result["models"] = {
                 "currentModelId": session["model"],
-                "availableModels": [{"modelId": m, "name": m} for m in MODELS],
+                "availableModels": [
+                    {"modelId": m, "name": m, "description": DESCRIPTIONS[m]} for m in MODELS
+                ],
             }
         return result
 
@@ -300,7 +382,7 @@ class Agent:
 
         if text.startswith("/effort "):
             level = text.split(" ", 1)[1].strip()
-            if level in ("low", "medium", "high", "max"):
+            if level in V2_EFFORTS:
                 await say(f"Effort set to {level}\n")
             else:
                 await say(f"invalid value '{level}' for 'output_config.effort'\n")

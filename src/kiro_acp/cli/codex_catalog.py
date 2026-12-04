@@ -1,15 +1,16 @@
 """Generate a Codex ``model_catalog_json`` file that lists Kiro's models in direct tool mode.
 
-Codex CLI ships a bundled model catalogue. Names it recognizes (``gpt-5.6-*``,
-``gpt-6-*``) are switched to its "Responses Lite" wire format and *code mode*, which
+Codex CLI ships a bundled model catalogue. Names it recognizes (its own ``gpt-*``
+models) are switched to its "Responses Lite" wire format and *code mode*, which
 sends no ordinary function tools and therefore cannot work through the gateway's
 tool emulation. A ``model_catalog_json`` file replaces the bundled catalogue, so
 every Kiro model can be listed with ``tool_mode: "direct"`` and
 ``use_responses_lite: false`` while keeping Codex's own base instructions.
 
-The base instructions are copied from a reference entry in Codex's published
-catalogue (fetched from GitHub for the installed Codex version) so Codex keeps its
-real system prompt; nothing here invents one.
+Kiro's models are discovered from Kiro; nothing in this module names one. What it
+needs from Codex is a template: each entry is a copy of a reference entry in Codex's
+published catalogue (fetched from GitHub for the installed Codex version), so Codex
+keeps its real instructions and defaults; nothing here invents them.
 """
 
 from __future__ import annotations
@@ -25,14 +26,8 @@ from typing import Any
 CATALOG_URL = (
     "https://raw.githubusercontent.com/openai/codex/{ref}/codex-rs/models-manager/models.json"
 )
-REFERENCE_SLUGS = (
-    "gpt-5.6-luna",
-    "gpt-5.6-terra",
-    "gpt-5.6-sol",
-    "gpt-6-astra",
-    "gpt-5.5",
-    "gpt-5.4",
-)
+TOOL_MODES = {"direct": "direct", "code": "code_mode_only"}
+"""Gateway setting -> Codex ``tool_mode`` value (Codex ignores values it does not know)."""
 
 
 def codex_version() -> str | None:
@@ -63,16 +58,37 @@ def fetch_reference_catalog(
     raise RuntimeError(f"Could not download Codex's model catalogue: {last_error}")
 
 
+def _has_instructions(model: dict[str, Any]) -> bool:
+    # Codex <= 0.15x carries the prompt in ``base_instructions``; later releases moved
+    # it into ``model_messages``.
+    return bool(model.get("base_instructions") or model.get("model_messages"))
+
+
 def reference_entry(catalog: dict[str, Any]) -> dict[str, Any]:
-    models = catalog.get("models") or []
-    by_slug = {m.get("slug"): m for m in models if isinstance(m, dict)}
-    for slug in REFERENCE_SLUGS:
-        if slug in by_slug:
-            return by_slug[slug]
-    for model in models:
-        if isinstance(model, dict) and model.get("base_instructions"):
-            return model
-    raise RuntimeError("Codex catalogue has no usable reference entry")
+    """Pick the entry to clone: the plainest model Codex lists for that release.
+
+    Chosen by the entry's fields rather than by name, so a Codex release that renames
+    its models needs no change here. Entries that carry Codex's instructions come
+    first, then ones shown in its model picker and usable over the API, then the one
+    that asks for the fewest experimental client tools (the gateway serves ordinary
+    function tools), and among equals the longest-established (highest ``priority``
+    number in Codex's own ordering).
+    """
+    models = [m for m in catalog.get("models") or [] if isinstance(m, dict) and m.get("slug")]
+    if not models:
+        raise RuntimeError("Codex catalogue has no usable reference entry")
+
+    def rank(model: dict[str, Any]) -> tuple[bool, bool, bool, int, float]:
+        priority = model.get("priority")
+        return (
+            not _has_instructions(model),
+            model.get("visibility") not in (None, "list"),
+            model.get("supported_in_api") is False,
+            len(model.get("experimental_supported_tools") or []),
+            -float(priority) if isinstance(priority, int | float) else 0.0,
+        )
+
+    return min(models, key=rank)
 
 
 def build_catalog(
@@ -96,11 +112,16 @@ def build_catalog(
         entry["priority"] = index + 1
         entry["visibility"] = "list"
         entry["supported_in_api"] = True
-        entry["tool_mode"] = tool_mode
+        entry["tool_mode"] = TOOL_MODES.get(tool_mode, tool_mode)
         entry["use_responses_lite"] = False
         entry["prefer_websockets"] = False
         entry["supports_search_tool"] = False
         entry["minimal_client_version"] = None
+        # The reference model's own upgrade notice and experimental tools are not Kiro's.
+        if "upgrade" in entry:
+            entry["upgrade"] = None
+        if "experimental_supported_tools" in entry:
+            entry["experimental_supported_tools"] = []
         window = context_window or model.get("context_length")
         if window:
             entry["context_window"] = window

@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 JSON = dict[str, Any]
-Role = Literal["user", "assistant", "tool"]
+Role = Literal["user", "assistant", "tool", "system"]
+"""``system`` is an instruction that arrived mid-conversation (see ``add_instruction``)."""
 
 
 @dataclass(slots=True)
@@ -175,6 +176,26 @@ def canonical_tool(tool: ToolDef) -> str:
         {"n": tool.name, "d": tool.description, "p": tool.parameters, "k": tool.kind},
         sort_keys=True,
     )
+
+
+def add_instruction(conversation: Conversation, text: str, *, role: str = "system") -> None:
+    """Place a client ``system`` / ``developer`` message.
+
+    Before the first assistant turn it is part of the system prompt, as it always was.
+    Once the conversation is under way it stays where the client put it, as a
+    ``system``-role message: clients such as Codex (0.17x) and Claude Code append
+    instructions after tool output, and folding those into the system prompt changed
+    the conversation's prefix, so the live Kiro session was never matched again and
+    every tool round trip started a new one.
+    """
+    if not text.strip():
+        return
+    if any(message.role == "assistant" for message in conversation.messages):
+        conversation.messages.append(Message("system", [TextPart(text)], name=role))
+    elif conversation.system:
+        conversation.system = (conversation.system + "\n\n" + text).strip()
+    else:
+        conversation.system = text
 
 
 def canonical_message(message: Message) -> JSON:

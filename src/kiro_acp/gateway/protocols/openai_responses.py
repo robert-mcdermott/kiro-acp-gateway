@@ -24,6 +24,7 @@ from kiro_acp.gateway.conversation import (
     ToolChoice,
     ToolDef,
     ToolResultPart,
+    add_instruction,
 )
 from kiro_acp.gateway.protocols.common import (
     custom_input,
@@ -92,10 +93,7 @@ def parse_input(conversation: Conversation, value: Any) -> list[ToolDef]:
             role = item.get("role")
             content = item.get("content")
             if role in ("system", "developer"):
-                text = text_of_content(content)
-                conversation.system = (
-                    (conversation.system + "\n\n" + text).strip() if conversation.system else text
-                )
+                add_instruction(conversation, text_of_content(content), role=role)
             elif role == "user":
                 conversation.messages.append(Message("user", message_parts(content)))
             elif role == "assistant":

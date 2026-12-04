@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
+from kiro_acp._version import __version__
 from kiro_acp.acp import jsonrpc
 from kiro_acp.acp.errors import (
     JSONRPC_INTERNAL_ERROR,
@@ -60,7 +61,7 @@ class ACPClient:
         env: Mapping[str, str] | None = None,
         handlers: ClientHandlers | None = None,
         client_name: str = "kiro-acp",
-        client_version: str = "0.1.0",
+        client_version: str = __version__,
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
         recorder: FrameRecorder | None = None,
     ) -> None:

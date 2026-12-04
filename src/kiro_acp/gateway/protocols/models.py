@@ -31,17 +31,18 @@ def hyphenated(model_id: str) -> str | None:
     return alias if alias != model_id else None
 
 
-def catalogue(backend: KiroBackend, models) -> list[tuple[str, str | None, str | None]]:
-    """(id, display name, description) rows, including Claude Code friendly aliases."""
-    rows = [(m.model_id, m.name, m.description) for m in models]
+def catalogue(backend: KiroBackend, models) -> list[tuple[str, str | None, str | None, object]]:
+    """(id, display name, description, source model) rows, including Claude Code friendly aliases."""
+    rows = [(m.model_id, m.name, m.description, m) for m in models]
     default = backend.settings.default_model or backend._default_model
-    default_desc = next((m.description for m in models if m.model_id == default), None)
+    default_model = next((m for m in models if m.model_id == default), None)
+    default_desc = default_model.description if default_model else None
     if backend.settings.model_alias_style == "both":
         seen = {m.model_id for m in models}
         for m in models:
             alias = hyphenated(m.model_id)
             if alias and alias not in seen:
-                rows.append((alias, m.name, f"Alias of {m.model_id}"))
+                rows.append((alias, m.name, f"Alias of {m.model_id}", m))
                 seen.add(alias)
         for alias in ("claude-auto", "auto"):
             if alias not in seen:
@@ -50,14 +51,32 @@ def catalogue(backend: KiroBackend, models) -> list[tuple[str, str | None, str |
                         alias,
                         "Kiro default model",
                         f"Alias of the gateway default model ({default}). {default_desc or ''}".strip(),
+                        default_model,
                     )
                 )
     return rows
 
 
-def openai_model(model_id: str, description: str | None, created: int) -> dict:
-    window = context_window(description)
-    return {
+def kiro_details(model) -> dict | None:
+    """What Kiro advertises about a model beyond its description (v3 engine, kiro-cli 3.x)."""
+    if model is None:
+        return None
+    details: dict = {}
+    if model.rate_multiplier is not None:
+        details["rate_multiplier"] = model.rate_multiplier
+    if model.kiro.get("hasEffort") is not None:
+        details["effort_levels"] = model.effort_levels
+    if model.default_effort:
+        details["default_effort"] = model.default_effort
+    if model.is_default:
+        details["kiro_default"] = True
+    return details or None
+
+
+def openai_model(model_id: str, description: str | None, created: int, model=None) -> dict:
+    # An alias row describes itself ("Alias of X"); its window is the source model's.
+    window = context_window(model.description if model is not None else description)
+    entry = {
         "id": model_id,
         "object": "model",
         "created": created,
@@ -68,15 +87,19 @@ def openai_model(model_id: str, description: str | None, created: int) -> dict:
         "max_completion_tokens": DEFAULT_MAX_OUTPUT,
         "top_provider": {"context_length": window, "max_completion_tokens": DEFAULT_MAX_OUTPUT},
     }
+    details = kiro_details(model)
+    if details:
+        entry["kiro"] = details
+    return entry
 
 
-def anthropic_model(model_id: str, name: str | None, description: str | None) -> dict:
+def anthropic_model(model_id: str, name: str | None, description: str | None, model=None) -> dict:
     return {
         "type": "model",
         "id": model_id,
         "display_name": name or model_id,
         "created_at": "2025-01-01T00:00:00Z",
-        "max_input_tokens": context_window(description),
+        "max_input_tokens": context_window(model.description if model is not None else description),
         "max_tokens": DEFAULT_MAX_OUTPUT,
     }
 
@@ -114,7 +137,8 @@ def make_router(backend_dep, auth_dep, *, style: str = "auto") -> APIRouter:
         rows = catalogue(backend, models)
         if anthropic_style(request):
             data = [
-                anthropic_model(model_id, name, description) for model_id, name, description in rows
+                anthropic_model(model_id, name, description, model)
+                for model_id, name, description, model in rows
             ]
             return JSONResponse(
                 {
@@ -128,8 +152,8 @@ def make_router(backend_dep, auth_dep, *, style: str = "auto") -> APIRouter:
             {
                 "object": "list",
                 "data": [
-                    openai_model(model_id, description, created)
-                    for model_id, _, description in rows
+                    openai_model(model_id, description, created, model)
+                    for model_id, _, description, model in rows
                 ],
             }
         )
@@ -149,7 +173,9 @@ def make_router(backend_dep, auth_dep, *, style: str = "auto") -> APIRouter:
                 code="model_not_found",
             )
         if anthropic_style(request):
-            return JSONResponse(anthropic_model(model.model_id, model.name, model.description))
-        return JSONResponse(openai_model(model.model_id, model.description, now()))
+            return JSONResponse(
+                anthropic_model(model.model_id, model.name, model.description, model)
+            )
+        return JSONResponse(openai_model(model.model_id, model.description, now(), model))
 
     return router

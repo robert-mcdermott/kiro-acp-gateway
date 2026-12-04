@@ -24,6 +24,7 @@ from kiro_acp.gateway.conversation import (
     ToolChoice,
     ToolDef,
     ToolResultPart,
+    add_instruction,
 )
 from kiro_acp.gateway.protocols.common import (
     header_options,
@@ -156,7 +157,7 @@ def build_conversation(body: JSON) -> Conversation:
                     # thinking / redacted_thinking / server tool blocks are dropped.
             conversation.messages.append(Message("assistant", parts))
         elif role == "system":
-            conversation.system = (conversation.system + "\n\n" + system_text(content)).strip()
+            add_instruction(conversation, system_text(content))
         else:
             raise GatewayError(f"Unsupported message role {role!r}", code="invalid_role")
     conversation.tools = parse_tools(body.get("tools") or [])

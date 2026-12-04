@@ -125,9 +125,42 @@ class InitializeResult(_Lenient):
 
 
 class ModelInfo(_Lenient):
+    """A model the agent advertises.
+
+    The v3 engine attaches ``_meta.kiro`` to each entry (kiro-cli 3.x): the credit rate
+    multiplier, the effort levels the model accepts, and which model is Kiro's default.
+    The v2 engine sends only the id, name and description.
+    """
+
     model_id: str = Field(alias="modelId")
     name: str | None = None
     description: str | None = None
+    meta: JSON = Field(default_factory=dict, alias="_meta")
+
+    @property
+    def kiro(self) -> JSON:
+        value = self.meta.get("kiro") if isinstance(self.meta, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    @property
+    def rate_multiplier(self) -> float | None:
+        value = self.kiro.get("rateMultiplier")
+        return float(value) if isinstance(value, int | float) else None
+
+    @property
+    def effort_levels(self) -> list[str]:
+        if self.kiro.get("hasEffort") is False:
+            return []
+        return [str(level) for level in self.kiro.get("effortLevels") or []]
+
+    @property
+    def default_effort(self) -> str | None:
+        value = self.kiro.get("defaultEffortLevel")
+        return str(value) if value else None
+
+    @property
+    def is_default(self) -> bool:
+        return self.kiro.get("isDefaultModel") is True
 
 
 class ModeInfo(_Lenient):
@@ -203,27 +236,32 @@ class SessionInfo(_Lenient):
             self.config_options = config_options
         for option in config_options:
             if option.category == "model" or option.id == "model":
-                if not self.available_models:
-                    self.available_models = [
-                        ModelInfo(
-                            modelId=str(o["value"]),
-                            name=o.get("name"),
-                            description=o.get("description"),
-                        )
-                        for o in option.options
-                        if isinstance(o, dict) and o.get("value")
-                    ]
+                # The latest list wins: kiro-cli 3.x can answer ``session/new`` with only
+                # the current model and send the full catalogue in an update right after.
+                advertised = [
+                    ModelInfo(
+                        modelId=str(o["value"]),
+                        name=o.get("name"),
+                        description=o.get("description"),
+                        meta=o.get("_meta") if isinstance(o.get("_meta"), dict) else {},
+                    )
+                    for o in option.options
+                    if isinstance(o, dict) and o.get("value")
+                ]
+                if advertised:
+                    self.available_models = advertised
                 if option.current_value is not None:
                     self.current_model_id = str(option.current_value)
             elif option.category == "mode" or option.id == "mode":
-                if not self.available_modes:
-                    self.available_modes = [
-                        ModeInfo(
-                            id=str(o["value"]), name=o.get("name"), description=o.get("description")
-                        )
-                        for o in option.options
-                        if isinstance(o, dict) and o.get("value")
-                    ]
+                modes = [
+                    ModeInfo(
+                        id=str(o["value"]), name=o.get("name"), description=o.get("description")
+                    )
+                    for o in option.options
+                    if isinstance(o, dict) and o.get("value")
+                ]
+                if modes:
+                    self.available_modes = modes
                 if option.current_value is not None:
                     self.current_mode_id = str(option.current_value)
 

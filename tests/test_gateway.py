@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from kiro_acp.gateway.app import create_app
-from kiro_acp.gateway.backend import KiroBackend
+from kiro_acp.gateway.backend import GatewayError, KiroBackend
 from kiro_acp.gateway.config import Settings
 from tests.conftest import fake_agent_command
 
@@ -109,6 +109,92 @@ async def test_models_openai_and_anthropic(client: httpx.AsyncClient) -> None:
     assert anthropic["data"][0]["type"] == "model"
     one = await client.get("/v1/models/claude-sonnet-4-6-20260101")
     assert one.status_code == 200 and one.json()["id"] == "claude-sonnet-4.6"
+
+
+async def test_models_carry_kiro_details_and_alias_windows(
+    client: httpx.AsyncClient, engine: str
+) -> None:
+    data = {m["id"]: m for m in (await client.get("/v1/models")).json()["data"]}
+    # An alias row reports its source model's window, not the 200K default.
+    assert data["claude-opus-4.8"]["context_length"] == 1_000_000
+    assert data["claude-opus-4-8"]["context_length"] == 1_000_000
+    assert data["auto"]["context_length"] == 1_000_000  # default model is claude-opus-4.8
+    assert data["gpt-5.6-terra"]["context_length"] == 200_000
+    if engine == "v3":  # v3 advertises per-model metadata; v2 does not
+        assert data["claude-opus-4.8"]["kiro"] == {
+            "rate_multiplier": 2.0,
+            "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+            "default_effort": "medium",
+        }
+        assert data["claude-opus-4-8"]["kiro"] == data["claude-opus-4.8"]["kiro"]
+        assert data["claude-sonnet-4.6"]["kiro"]["kiro_default"] is True
+        assert data["gpt-5.6-terra"]["kiro"] == {"rate_multiplier": 1.0, "effort_levels": []}
+    else:
+        assert "kiro" not in data["claude-opus-4.8"]
+    anthropic = (await client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})).json()
+    windows = {m["id"]: m["max_input_tokens"] for m in anthropic["data"]}
+    assert windows["claude-sonnet-4-6"] == 1_000_000
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ("claude-sonnet-4-6[1m]", "claude-sonnet-4.6"),  # Claude Code 1M suffix
+        ("anthropic/claude-sonnet-4.6", "claude-sonnet-4.6"),  # provider path
+        ("openrouter/openai/gpt-5.6-terra", "gpt-5.6-terra"),
+        ("us.anthropic.claude-sonnet-4-6-v1:0", "claude-sonnet-4.6"),  # Bedrock
+        ("claude-sonnet-4-6@20260101", "claude-sonnet-4.6"),  # Vertex
+        ("claude-sonnet-4-6-thinking", "claude-sonnet-4.6"),
+        ("kiro/gpt-5.6-terra", "gpt-5.6-terra"),
+        ("claude-sonnet", "claude-sonnet-4.6"),  # prefix
+        # Same family beats the default model (claude-opus-4.8 here) ...
+        ("claude-3-5-sonnet-20241022", "claude-sonnet-4.6"),
+        ("claude-sonnet-5-5", "claude-sonnet-4.6"),
+        ("sonnet", "claude-sonnet-4.6"),
+        ("terra", "gpt-5.6-terra"),
+        # ... and anything else still falls back to it.
+        ("gpt-4o-mini", "claude-opus-4.8"),
+        ("gemini-3-pro", "claude-opus-4.8"),
+        ("claude-haiku-4-5-20251001", "claude-opus-4.8"),
+    ],
+)
+async def test_model_name_resolution(
+    client: httpx.AsyncClient, requested: str, expected: str
+) -> None:
+    backend = client.app.state.backend  # type: ignore[attr-defined]
+    assert await backend.resolve_model(requested) == expected
+
+
+async def test_family_fallback_respects_model_fallback_off(workspace: Path, engine: str) -> None:
+    settings = make_settings(workspace, engine=engine, model_fallback=False)
+    backend = FakeKiroBackend(settings)
+    assert await backend.resolve_model("anthropic/claude-sonnet-4-6[1m]") == "claude-sonnet-4.6"
+    with pytest.raises(GatewayError, match="Unknown model"):
+        await backend.resolve_model("claude-3-5-sonnet-20241022")
+
+
+async def test_effort_is_reported_and_adapted(client: httpx.AsyncClient) -> None:
+    """A level the model lacks ("none" on Claude) becomes the nearest one; kiro.effort says which."""
+    response = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "claude-sonnet-4.6",
+            "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": "echo: hi"}],
+        },
+    )
+    assert response.status_code == 200
+    kiro = response.json()["kiro"]
+    assert kiro["effort"] == "low" and "effort_warning" not in kiro
+    xhigh = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "claude-sonnet-4.6",
+            "reasoning_effort": "xhigh",
+            "messages": [{"role": "user", "content": "echo: hi"}],
+        },
+    )
+    assert xhigh.json()["kiro"]["effort"] == "xhigh"
 
 
 # --------------------------------------------------------------------------- chat completions
@@ -936,6 +1022,125 @@ async def test_mcp_bridge_chat_roundtrip(mcp_client: httpx.AsyncClient) -> None:
     assert body2["choices"][0]["finish_reason"] == "stop"
     assert body2["kiro"]["session_id"] == body["kiro"]["session_id"]
     assert mcp_client.app.state.backend.health()["live_sessions"] == 1  # type: ignore[attr-defined]
+
+
+async def test_mcp_bridge_survives_instruction_after_tool_output(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """Codex 0.17x appends a developer message after tool output; the open turn must continue."""
+    tools = [
+        {"type": "function", "name": "Read", "parameters": READ_TOOL["function"]["parameters"]}
+    ]
+    opening = [
+        {"type": "message", "role": "developer", "content": "You are Codex."},
+        {"type": "message", "role": "user", "content": 'mcp:Read:{"file_path": "notes.txt"}'},
+    ]
+    first = await mcp_client.post(
+        "/v1/responses", json={"model": "x", "input": opening, "tools": tools}
+    )
+    assert first.status_code == 200, first.text
+    body = first.json()
+    call = next(item for item in body["output"] if item["type"] == "function_call")
+    second = await mcp_client.post(
+        "/v1/responses",
+        json={
+            "model": "x",
+            "tools": tools,
+            "input": [
+                *opening,
+                *body["output"],
+                {
+                    "type": "function_call_output",
+                    "call_id": call["call_id"],
+                    "output": "hello from notes",
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": "<tools>Added deferred tool namespaces</tools>",
+                },
+            ],
+        },
+    )
+    assert second.status_code == 200, second.text
+    body2 = second.json()
+    # The blocked turn continued in the same Kiro process instead of a replay in a new one.
+    assert body2["kiro"]["reused_session"] is True
+    text = next(item for item in body2["output"] if item["type"] == "message")["content"][0]["text"]
+    assert text.startswith("result: hello from notes")
+    assert "[Developer message]: <tools>Added deferred tool namespaces</tools>" in text
+    assert mcp_client.app.state.backend.health()["live_sessions"] == 1  # type: ignore[attr-defined]
+
+
+def test_instructions_keep_their_place_once_the_conversation_started() -> None:
+    from kiro_acp.gateway.prompting import render_message
+    from kiro_acp.gateway.protocols import anthropic, openai_chat, openai_responses
+
+    # Before the first assistant turn: part of the system prompt, wherever it sits.
+    chat = openai_chat.build_conversation(
+        {
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"},
+                {"role": "developer", "content": "use metric units"},
+            ]
+        }
+    )
+    assert chat.system == "be brief\n\nuse metric units"
+    assert [m.role for m in chat.messages] == ["user"]
+    # After it: an in-sequence message, so the prefix a live session was keyed on is unchanged.
+    turn_one = [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "hi"},
+    ]
+    before = openai_chat.build_conversation({"messages": turn_one})
+    after = openai_chat.build_conversation(
+        {
+            "messages": [
+                *turn_one,
+                {"role": "assistant", "content": "hello"},
+                {"role": "system", "content": "the user switched to dark mode"},
+                {"role": "user", "content": "thanks"},
+            ]
+        }
+    )
+    assert after.system == before.system == "be brief"
+    assert [m.role for m in after.messages] == ["user", "assistant", "system", "user"]
+    from kiro_acp.gateway.prompting import assistant_message
+
+    start = after.prefix_length_for_affinity()
+    assert after.fingerprint(start) == before.fingerprint_after(assistant_message("hello", []))
+    assert render_message(after.messages[2]) == (
+        '<message role="system">\nthe user switched to dark mode\n</message>'
+    )
+    # Same rule on the other two APIs.
+    messages = anthropic.build_conversation(
+        {
+            "system": "sys",
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "system", "content": "reminder"},
+                {"role": "user", "content": "more"},
+            ],
+        }
+    )
+    assert messages.system == "sys" and messages.messages[2].role == "system"
+    responses = openai_responses.build_conversation(
+        {
+            "input": [
+                {"type": "message", "role": "developer", "content": "You are Codex."},
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "message", "role": "assistant", "content": "hello"},
+                {"type": "message", "role": "developer", "content": "new tools"},
+            ]
+        }
+    )
+    assert responses.system == "You are Codex."
+    assert render_message(responses.messages[-1]) == (
+        '<message role="developer">\nnew tools\n</message>'
+    )
 
 
 async def test_mcp_bridge_parallel_calls_streaming_anthropic(mcp_client: httpx.AsyncClient) -> None:

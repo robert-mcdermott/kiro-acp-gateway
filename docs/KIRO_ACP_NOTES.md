@@ -1,7 +1,41 @@
-# Kiro CLI ACP behaviour (observed with kiro-cli 2.22.0)
+# Kiro CLI ACP behaviour (observed with kiro-cli 2.22.0 and 3.8.1)
 
 These notes record what `kiro-cli acp` actually sends, which the library relies on. They
-were captured with the probe scripts used while building this project.
+were captured with the probe scripts used while building this project. The body describes
+2.22.0 (September 2026); what changed by 3.8.1 (December 2026) is listed first. `kiro-cli`
+updates itself, so the installed version can change between two runs on the same day.
+
+## Changes observed with kiro-cli 3.8.1
+
+- **Launch flags.** Every v2-only flag (`--model`, `--effort`, `--agent`,
+  `--trust-all-tools`, and now `--trust-tools`) makes `--agent-engine v3` exit at once with
+  "not supported with --agent-engine=v3". `--auth-method cli` is now the default.
+- **Model catalogue race (v3).** About one cold start in four answers `session/new` with a
+  `model` option listing only the current model; a `config_option_update` with the full
+  list follows within milliseconds. The client therefore lets a later option list replace
+  an earlier one, waits briefly before calling a model unknown, and discovery waits out a
+  one-model answer.
+- **Per-model metadata (v3).** Each entry of the `model` option carries
+  `_meta.kiro: {rateMultiplier, rateUnit, hasEffort, effortLevels, defaultEffortLevel,
+  effortSchemaPath, thinkingToggleable, isDefaultModel}`. The v2 `models` field still has
+  only `modelId`, `name`, `description`.
+- **Effort (v3).** A config option `effortLevel` (category `thought_level`) now exists. Its
+  values follow the selected model: Claude models offer `low..max` including `xhigh`, GPT
+  models add `none`, and a model with `hasEffort: false` (`amazon-ergo`) has no option at
+  all. Setting a value the model lacks is not an error: the response returns the option
+  unchanged, so the client compares `currentValue` afterwards.
+- **Effort (v2).** `commands/execute` accepts `xhigh` and answers
+  `{"success": false, "message": "invalid effort level 'none'; must be one of: low, medium,
+  high, xhigh, max"}` for a level the model lacks. `_kiro.dev/metadata` now includes
+  `reasoning: {support, effortLevels}`.
+- **Capabilities (v3).** `sessionCapabilities` is now `list`, `close`, `delete`, `fork`, so
+  the spec `session/delete` works alongside `_kiro/session/delete`. New extension methods
+  include `_kiro/session/compact`, `_kiro/session/context`, `_kiro/session/export`,
+  `_kiro/memory/*`, `_kiro/job/*`; `agentCapabilities._meta.kiro.autoCompactionThreshold`
+  shows the engine compacts on its own (default 80%). `agentInfo` is still absent.
+- **New v3 updates.** `session_info_update` kinds `session_usage` (cumulative credits),
+  `display_error` (for example a user MCP server that failed to connect) and
+  `user_message_id_assigned`. Token counts are still not reported; only credits.
 
 ## Launch flags
 
@@ -10,7 +44,8 @@ kiro-cli acp [--agent-engine v2|v3] [--model ID] [--effort L] [--agent NAME]
              [--trust-all-tools] [--trust-tools A,B] [--auth-method cli] [-v]
 ```
 
-- `--agent-engine v3` rejects `--model`, `--effort`, `--agent`, `--trust-all-tools`.
+- `--agent-engine v3` rejects `--model`, `--effort`, `--agent`, `--trust-all-tools`, and
+  (3.x) `--trust-tools`.
 - `--auth-method cli` is only valid with v3. Without it, v3 sends the client
   `_kiro/auth/getAccessToken` requests and stalls if they are not answered.
 
@@ -139,6 +174,11 @@ recorded for the roadmap (P6):
 | `initialize.protocolVersion` | client → agent | Kiro Crew sends `"2025-08-22"` on v2 and `1` on v3; kiro-cli 2.21 answers `1` either way. |
 
 ## Per-model observations (kiro-cli 2.22, September 2026)
+
+The catalogue has since moved on (3.8.1 lists 20 models, including `claude-opus-5.5`,
+`claude-sonnet-5.5`, `gpt-6.2-astra`, `gpt-6-luna`, `amazon-ergo`, `grok-4.7`); the rows
+below were not re-measured on the newer models. With 3.8.1, `gpt-5.6-luna` passed the
+integration suite on both engines and a Codex 0.172 session in code mode and direct mode.
 
 What this project has actually seen; "reported" marks findings taken from other
 projects' notes rather than reproduced here. Check `uv run kiro-acp models` for the
