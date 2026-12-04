@@ -4,6 +4,52 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-03
+
+Compatibility pass against kiro-cli 3.8.1 and Codex CLI 0.172 (the project was last
+verified with kiro-cli 2.22 and Codex 0.154). Details of what Kiro changed are in
+`docs/KIRO_ACP_NOTES.md`.
+
+### Fixed
+
+- v3 engine: about one cold start in four answers `session/new` with only the current
+  model and sends the full catalogue in an update a moment later. The client ignored that
+  update, so the gateway could cache a one-model catalogue for ten minutes and reject
+  every other model as unknown. A later list now replaces an earlier one, model selection
+  waits for a late catalogue, and discovery waits out a one-model answer.
+- Mid-conversation `system` / `developer` messages (Codex 0.17x appends one after tool
+  output) were folded into the system prompt, which changed the conversation's prefix: the
+  live Kiro session was never matched again and each tool round trip started a new Kiro
+  process and replayed the transcript. They now stay in sequence on all three APIs and are
+  delivered with the tool results.
+- Model names: `claude-opus-5-5[1m]`, `anthropic/claude-sonnet-5.5`,
+  `us.anthropic.claude-opus-5-5-v1:0`, and `-thinking` suffixes resolved to the default
+  model instead of the model they name.
+- `/v1/models`: alias entries (`claude-opus-5-5`, `auto`) reported a 200K context window
+  whatever the real model's window was.
+- `KiroLaunchOptions.trust_tools` on the v3 engine made kiro-cli exit at launch.
+- `KIRO_GATEWAY_CODEX_TOOL_MODE=code` wrote a `tool_mode` value Codex does not know
+  (`code`); it is now `code_mode_only`.
+- `KiroAgent` / `ACPClient` used as a library sent a stale literal as `clientInfo.version`
+  unless one was passed; the default is now the package version.
+
+### Added
+
+- Same-family fallback: an unavailable `claude-opus-4-1`, `claude-3-5-sonnet-...`, or a
+  bare `opus` resolves to the first advertised model of that family before the default
+  model is used. Off with `KIRO_GATEWAY_MODEL_FALLBACK=false`.
+- Effort levels `xhigh` and `none` are passed through instead of being collapsed to `max`
+  and `low`; a level the selected model lacks becomes the nearest one it offers, and
+  `kiro.effort` reports what was applied. Effort now works on the v3 engine (kiro-cli 3.x).
+- `/v1/models` entries carry `kiro.rate_multiplier`, `kiro.effort_levels`, and
+  `kiro.default_effort` (v3 engine); `kiro-acp models` prints the same.
+
+### Changed
+
+- The Codex catalogue template is chosen by its fields instead of a list of Codex model
+  names, and the copies no longer inherit the template's upgrade notice or experimental
+  tools.
+
 ## [0.1.2] - 2026-09-18
 
 Fixes for the six findings of the 2026-09-18 compatibility review

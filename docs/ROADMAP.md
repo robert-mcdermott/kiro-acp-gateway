@@ -106,6 +106,8 @@ return the best effort with `kiro.schema_valid=false`.
 v3's `session_info_update` context breakdown includes token counts for context files;
 capture any per-turn token fields Kiro adds in future releases and prefer them over
 estimates, keeping `usage.estimated` accurate.
+*2026-12-03:* Re-checked on kiro-cli 3.8.1: still credits only (`turn_completion`, and a
+new cumulative `session_usage`); no token counts on either engine.
 
 ## P4 — operations and tooling
 
@@ -307,6 +309,16 @@ crosses a threshold and wait for `_kiro.dev/compaction/status`; a fresh metadata
 follows about a second later. Harness clients manage their own context, so leave them
 alone.
 *2026-09-17:* `contextUsagePercentage` and `credits` are already in every response's `kiro` block (documented). Auto-compaction for affinity sessions remains open.
+*2026-12-03:* kiro-cli 3.8.1's v3 engine compacts on its own (`autoCompactionThreshold`,
+default 80%) and exposes `_kiro/session/compact`, so this now only matters for v2.
+
+### 42. Keep the Kiro session when a harness's tool list grows — M
+Codex in direct-tool mode sends more tools in its second request than in its first (its
+own MCP servers finish connecting: 219 then 239 tools in one observed session). The pool
+keys on the tool set, so that one round trip starts a new Kiro session and replays the
+transcript; later round trips match again. Options: treat a superset as the same session
+and send `notifications/tools/list_changed` from the bridge, or key the pool on the tools
+the pending turn actually used.
 
 ### 39. Trusted tool identity in rules and activity — DONE — S
 `tool_call._meta.kiro.toolName` is the real `@server/tool` identity and

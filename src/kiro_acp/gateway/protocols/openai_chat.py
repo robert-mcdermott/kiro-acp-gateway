@@ -23,6 +23,7 @@ from kiro_acp.gateway.conversation import (
     ToolChoice,
     ToolDef,
     ToolResultPart,
+    add_instruction,
 )
 from kiro_acp.gateway.protocols.common import (
     custom_input,
@@ -50,14 +51,13 @@ def build_conversation(body: JSON) -> Conversation:
     if not isinstance(raw_messages, list) or not raw_messages:
         raise GatewayError("'messages' must be a non-empty array", code="invalid_messages")
     conversation = Conversation()
-    system_parts: list[str] = []
     for raw in raw_messages:
         if not isinstance(raw, dict):
             raise GatewayError("Each message must be an object", code="invalid_messages")
         role = raw.get("role")
         content = raw.get("content")
         if role in ("system", "developer"):
-            system_parts.append(text_of_content(content))
+            add_instruction(conversation, text_of_content(content), role=role)
         elif role == "user":
             conversation.messages.append(Message("user", user_parts(content), name=raw.get("name")))
         elif role == "assistant":
@@ -108,7 +108,6 @@ def build_conversation(body: JSON) -> Conversation:
                 conversation.messages.append(Message("tool", [result]))
         else:
             raise GatewayError(f"Unsupported message role {role!r}", code="invalid_role")
-    conversation.system = "\n\n".join(p for p in system_parts if p.strip())
     conversation.tools = parse_tools(body)
     conversation.tool_choice = parse_tool_choice(body.get("tool_choice", body.get("function_call")))
     conversation.json_output = parse_response_format(body.get("response_format"))

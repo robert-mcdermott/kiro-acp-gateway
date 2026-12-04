@@ -6,7 +6,8 @@ Two agent engines exist in Kiro CLI 2.22+:
   ``models`` field on ``session/new``, supports ``session/set_model``, and
   handles ``/effort`` slash commands sent as prompts.
 * ``v3`` (KAS, "Kiro Agent Server") – spec-compliant ``configOptions`` for
-  ``mode``, ``model`` and ``autopilot``; supports ``session/list``; requires
+  ``mode``, ``model``, ``effortLevel`` (kiro-cli 3.x) and ``autopilot``; supports
+  ``session/list``; requires
   ``--auth-method cli`` so it does not ask the client for access tokens; asks
   the client for ``_kiro/terminal/shell_type``; and uses the client's ``fs``/
   ``terminal`` capabilities when advertised.
@@ -23,6 +24,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from kiro_acp._version import __version__
 from kiro_acp.acp.client import ACPClient
 from kiro_acp.acp.errors import ACPError, ACPRemoteError
 from kiro_acp.acp.handlers import ClientHandlers
@@ -33,6 +35,8 @@ from kiro_acp.acp.types import JSON, InitializeResult, ModelInfo, SessionInfo
 LOG = logging.getLogger("kiro_acp.acp.kiro")
 
 ENGINES = ("v3", "v2", "v1")
+LAUNCH_EFFORTS = ("low", "medium", "high", "max")
+"""Levels every kiro-cli release takes on ``--effort`` (v2 engine)."""
 DEFAULT_ENGINE = "v3"
 
 
@@ -64,7 +68,10 @@ class KiroLaunchOptions:
         if self.model and not v3:
             # v3 rejects --model; KiroAgent selects it through the `model` config option.
             argv += ["--model", self.model]
-        if self.effort and not v3:
+        if self.effort in LAUNCH_EFFORTS and not v3:
+            # v3 rejects --effort, and "none"/"xhigh" are not accepted by every model or
+            # kiro-cli release; those are applied per session instead, with a fallback
+            # (KiroAgent.new_session -> Session.set_effort).
             argv += ["--effort", self.effort]
         if self.agent and not v3:
             # v3 rejects --agent; KiroAgent applies it with session/set_mode.
@@ -72,7 +79,9 @@ class KiroLaunchOptions:
         if self.trust_all_tools and not v3:
             # v3 rejects --trust-all-tools; KiroAgent turns the `autopilot` option on instead.
             argv.append("--trust-all-tools")
-        if self.trust_tools:
+        if self.trust_tools and not v3:
+            # v3 refuses to start with --trust-tools (kiro-cli 3.x); tool trust there is
+            # the `autopilot` option plus the client's permission answers.
             argv += ["--trust-tools", ",".join(self.trust_tools)]
         argv += ["-v"] * max(0, int(self.verbose))
         argv += list(self.extra_args)
@@ -92,7 +101,7 @@ class KiroAgent:
         cwd: str | os.PathLike[str] | None = None,
         handlers: ClientHandlers | None = None,
         client_name: str = "kiro-acp",
-        client_version: str = "0.1.0",
+        client_version: str = __version__,
         request_timeout: float = 60.0,
         record_frames: str | None = None,
     ) -> None:
@@ -127,6 +136,7 @@ class KiroAgent:
         )
         self.sessions: dict[str, Session] = {}
         self.model_list_timeout = 20.0
+        self.partial_catalogue_wait = 3.0
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -196,6 +206,7 @@ class KiroAgent:
             self.client, SessionInfo.from_result(result), cwd=session_cwd, engine=self.engine
         )
         self.sessions[session.session_id] = session
+        session.drain()  # updates sent alongside the result (v3: the full model catalogue)
         if self.engine == "v3" and not session.info.model_ids:
             ready = await session.wait_for(
                 lambda info: bool(info.model_ids), timeout=self.model_list_timeout
@@ -228,7 +239,9 @@ class KiroAgent:
             mode = mode or self.options.agent
             effort = effort or self.options.effort
         else:
-            session.effort = self.options.effort
+            if self.options.effort in LAUNCH_EFFORTS:
+                session.effort = self.options.effort  # applied at launch by --effort
+            effort = effort or self.options.effort
         if (
             autopilot is None
             and self.options.trust_all_tools
@@ -353,6 +366,13 @@ class KiroAgent:
         info: SessionInfo | None = None
         for attempt in range(1, max(1, attempts) + 1):
             session = await self.new_session(cwd=cwd)
+            if self.engine == "v3" and len(session.info.model_ids) == 1:
+                # kiro-cli 3.x sometimes answers with only the current model and sends
+                # the rest in an update a moment later; a real one-model plan costs a
+                # few seconds here, once per discovery.
+                await session.wait_for(
+                    lambda info: len(info.model_ids) > 1, timeout=self.partial_catalogue_wait
+                )
             info = session.info
             await self.close_session(session, delete=delete)
             if info.available_models or attempt == attempts:

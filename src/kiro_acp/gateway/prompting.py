@@ -85,6 +85,10 @@ def render_message(message: Message) -> str:
         if text:
             blocks.append(f'<message role="user">\n{text}\n</message>')
         return "\n".join(blocks)
+    if message.role == "system":
+        # An instruction the client added mid-conversation (system or developer role).
+        role = "developer" if message.name == "developer" else "system"
+        return f'<message role="{role}">\n{message.text().strip()}\n</message>'
     attrs = f' name="{message.name}"' if message.name else ""
     body = message.text().strip()
     if message.images and not body:

@@ -33,7 +33,8 @@ Everything is managed with [uv](https://docs.astral.sh/uv/).
 - macOS or Linux
 - Python 3.11 or newer (uv installs one for you if needed)
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
-- Kiro CLI 2.22 or newer on `PATH`, already logged in (`kiro-cli login`)
+- Kiro CLI 2.22 or newer on `PATH`, already logged in (`kiro-cli login`); last verified
+  with 3.8.1
 
 ## Installation
 
@@ -246,7 +247,7 @@ Agent Server); pass `--engine v2` for the older Rust engine. Differences that ma
 | | v3 (default) | v2 |
 |---|---|---|
 | Model selection | ACP `configOptions` | Kiro `session/set_model` extension |
-| Effort | not exposed by ACP for most models (warning) | `/effort <level>` slash command |
+| Effort | `effortLevel` config option, per model (kiro-cli 3.x; warning where a model has none) | `commands/execute`, else the `/effort <level>` slash command |
 | Stored sessions | `session/list`, `session/load`, delete via `_kiro/session/delete` | `session/load` only |
 | Permissions | `autopilot` option plus per-request prompts | per-request prompts, `--trust-all-tools` |
 | Client `fs`/`terminal` | used when offered | ignored |
@@ -303,11 +304,11 @@ Every client, script, or coding harness needs exactly three values:
 |---|---|---|
 | Base URL | `http://127.0.0.1:8000/v1` for OpenAI-style clients, `http://127.0.0.1:8000` for Anthropic-style clients (they add `/v1/messages` themselves) | Both prefixes are also served under `/openai/v1` and `/anthropic/v1`. |
 | API key | the value of `KIRO_GATEWAY_API_KEY` | Sent as `Authorization: Bearer <key>` or `x-api-key: <key>`. If the gateway has no key configured, any value is accepted. |
-| Model id | any id from `GET /v1/models` (or `uv run kiro-acp models`), e.g. `claude-sonnet-4.6`, `gpt-5.6-luna` | Hyphenated and dated forms (`claude-sonnet-4-6-20260101`) are normalised; unknown names fall back to the default model unless `KIRO_GATEWAY_MODEL_FALLBACK=false`. |
+| Model id | any id from `GET /v1/models` (or `uv run kiro-acp models`), e.g. `claude-sonnet-4.6`, `gpt-5.6-luna` | The list is discovered from Kiro, never hardcoded. Hyphenated, dated, and provider-prefixed forms (`claude-sonnet-4-6-20260101`, `anthropic/claude-sonnet-4.6`) are normalised; unknown names fall back to a model of the same family, then to the default model, unless `KIRO_GATEWAY_MODEL_FALLBACK=false`. |
 | Workspace (agent mode only) | `X-Kiro-Workspace: <project dir>` header, or `"kiro": {"workspace": ...}` in the body | The directory Kiro's own tools work in for scripts and curl. Must match `KIRO_GATEWAY_ALLOWED_WORKSPACES`. Harnesses ignore it: they run tools in their own directory. |
 
 Nothing else is required on the client side. Optional per-request headers:
-`X-Kiro-Effort` (`low|medium|high|max`), `X-Kiro-Agent` (a Kiro agent for agent mode),
+`X-Kiro-Effort` (`none|low|medium|high|xhigh|max`), `X-Kiro-Agent` (a Kiro agent for agent mode),
 `X-Kiro-Workspace` (a directory allowed by `KIRO_GATEWAY_ALLOWED_WORKSPACES`), and
 `X-Kiro-Permissions` (when `KIRO_GATEWAY_ALLOW_PERMISSION_OVERRIDE=true`). Effort can also
 be set in the body (`reasoning_effort`, `reasoning.effort`, `output_config.effort`).
@@ -380,7 +381,7 @@ r = requests.post(
             {"role": "system", "content": "You are a terse release-notes writer."},
             {"role": "user", "content": "Summarize the last commit in one line."},
         ],
-        "reasoning_effort": "low",           # optional: low | medium | high | max
+        "reasoning_effort": "low",           # optional: none | low | medium | high | xhigh | max
     },
     timeout=900,                             # Kiro turns can be long; match KIRO_GATEWAY_TIMEOUT
 )
@@ -567,9 +568,12 @@ styles work:
 
 **Model metadata comes from the gateway.** Codex asks each provider for
 `GET /v1/models?client_version=<its version>` in its own catalogue format. The gateway
-answers with an entry for every Kiro model (Codex's real base instructions for that
-version, fetched once from Codex's published catalogue and cached), so Codex shows no
-"Model metadata for `<model>` not found" warning and needs no `model_catalog_json`. By
+answers with an entry for every Kiro model, each a copy of a template entry from Codex's
+published catalogue for that version (fetched once and cached), so Codex shows no
+"Model metadata for `<model>` not found" warning and needs no `model_catalog_json`. The
+template is picked by its fields (the plainest model Codex lists), not by name, so a Codex
+release that renames its models needs no gateway change. `codex exec` 0.172 was not seen
+making this request; there, generate the file form below if you want the catalogue. By
 default those entries select Codex's direct function tools; `KIRO_GATEWAY_CODEX_TOOL_MODE=code`
 keeps code mode, and `KIRO_GATEWAY_CODEX_CATALOG=false` turns the endpoint off. Offline,
 the gateway falls back to the plain model list and Codex uses its built-in defaults.
@@ -712,10 +716,27 @@ and installs them itself. Nothing has to be done by hand on a new machine:
 
 ### How requests are translated
 
-**Models.** Requests may name any Kiro model id (`uv run kiro-acp models`). Common aliases
-are normalized (`claude-sonnet-4-6-20260101` becomes `claude-sonnet-4.6`; `claude-opus-4-8` becomes `claude-opus-4.8`). Unknown names fall back to `KIRO_GATEWAY_DEFAULT_MODEL` or
-Kiro's current default unless `KIRO_GATEWAY_MODEL_FALLBACK=false`, in which case they are
-rejected with a 404. Extra mappings: `KIRO_GATEWAY_MODEL_ALIASES='gpt-4*=gpt-5.6-terra,o3*=claude-opus-4.6'`.
+**Models.** The model list is read from Kiro at startup and refreshed every
+`KIRO_GATEWAY_MODELS_CACHE_TTL` seconds; nothing in the gateway names a model, so new Kiro
+models appear without an upgrade. Requests may name any Kiro model id
+(`uv run kiro-acp models`), and the spellings other tools use for the same model are
+normalized:
+
+| Client sends | Resolved to |
+|---|---|
+| `claude-sonnet-4-6`, `claude-sonnet-4-6-20260101`, `claude-sonnet-4-6-latest` | `claude-sonnet-4.6` |
+| `claude-opus-5-5[1m]` (Claude Code's 1M suffix), `claude-opus-5-5-thinking` | `claude-opus-5.5` |
+| `anthropic/claude-sonnet-5.5`, `openrouter/openai/gpt-5.6-terra` | the id after the last `/` |
+| `us.anthropic.claude-opus-5-5-v1:0` (Bedrock), `claude-opus-4-5@20251101` (Vertex) | `claude-opus-5.5`, `claude-opus-4.5` |
+| `kiro-gpt-5.6-luna`, `kiro/gpt-5.6-luna` | `gpt-5.6-luna` |
+| a prefix such as `claude-sonnet-4` or `gpt-6` | the first advertised model that starts with it |
+
+A name Kiro does not offer falls back in two steps. First to a model of the same family:
+`claude-opus-4-1`, `claude-3-opus-20240229`, or a bare `opus` pick the first `claude-opus-*`
+Kiro lists (it lists the newest first), so a Claude request is not answered by a GPT default.
+Then to `KIRO_GATEWAY_DEFAULT_MODEL` or Kiro's current default. With
+`KIRO_GATEWAY_MODEL_FALLBACK=false` both steps are off and the request is rejected with a
+404. Extra mappings: `KIRO_GATEWAY_MODEL_ALIASES='gpt-4*=gpt-5.6-terra,o3*=claude-opus-4.6'`.
 
 **Conversations and sessions.** Kiro keeps its own context, but every OpenAI or Anthropic
 request carries the whole conversation. In the default `affinity` mode the gateway
@@ -777,8 +798,12 @@ overloaded `503`, backend timeouts `504`, auth and connection problems `502`. Th
 code table is under *Error format*.
 
 **Effort.** `reasoning_effort`, `reasoning.effort`, and `output_config.effort` map to
-Kiro's `low|medium|high|max` (`xhigh` becomes `max`). The v3 engine only exposes effort for
-some models; when it cannot be applied the response carries `kiro.effort_warning`.
+Kiro's `none|low|medium|high|xhigh|max` (`minimal` becomes `low`). Which levels exist
+depends on the model: `/v1/models` lists them under `kiro.effort_levels` on the v3 engine.
+A level the model lacks is replaced by the nearest one it offers (`none` becomes `low` on
+Claude models), and `kiro.effort` in the response reports the level actually applied. A
+model with no effort setting at all (for example `amazon-ergo`) answers normally and the
+response carries `kiro.effort_warning`.
 
 **Usage.** Kiro meters credits, not tokens. Responses include estimated token counts
 (about four characters per token) so client dashboards keep working, plus the real
@@ -850,7 +875,23 @@ with the validation errors; the result carries `kiro.schema_valid` and, on failu
 **Kiro's tool activity** (agent mode) is rendered with arguments, unified diffs for edits,
 output excerpts for commands, and Kiro's plan as a checklist; `KIRO_GATEWAY_TOOL_ACTIVITY_DETAIL=brief`
 reduces it to one line per call. `/v1/models` reports each model's context window
-(`context_length`, Anthropic `max_input_tokens`) parsed from Kiro's descriptions.
+(`context_length`, Anthropic `max_input_tokens`) parsed from Kiro's descriptions; alias
+entries (`claude-opus-5-5`, `auto`) report the window of the model they point to. On the
+v3 engine each OpenAI-format entry also carries what Kiro advertises about the model:
+
+```json
+"kiro": {"rate_multiplier": 2.0, "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+         "default_effort": "medium"}
+```
+
+`rate_multiplier` is Kiro's credit multiplier for the model; `uv run kiro-acp models` shows
+the same columns.
+
+**Instructions sent mid-conversation.** `system` and `developer` messages before the first
+assistant turn form the system prompt. Ones a client adds later (Codex appends a
+`developer` message after tool output; Claude Code embeds `system` messages) stay where
+they were sent and reach Kiro as part of the next turn, so the conversation still matches
+its live Kiro session.
 
 ### Configuration reference
 

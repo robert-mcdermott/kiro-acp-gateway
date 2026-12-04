@@ -36,7 +36,10 @@ from kiro_acp.acp.types import (
 
 LOG = logging.getLogger("kiro_acp.acp.session")
 
-EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
+# What to try when an agent rejects a level: older kiro-cli releases have no ``xhigh``,
+# and ``none`` only exists for some models.
+EFFORT_FALLBACKS = {"none": "low", "xhigh": "max"}
 
 SESSION_UPDATE_METHODS = ("session/update", "session/notification", "_kiro.dev/session/update")
 
@@ -125,6 +128,8 @@ class Session:
         self.session_id = info.session_id
         self.effort: str | None = None
         self.effort_error: str | None = None
+        self.catalogue_settle = 5.0
+        """Seconds to wait for a late model catalogue before calling a model unknown (v3)."""
         self._turn_lock = asyncio.Lock()
         self._active_turn = False
         # Persistent subscription so notifications between turns (e.g. late
@@ -192,6 +197,12 @@ class Session:
     async def set_model(self, model_id: str) -> None:
         """Select a model, validating against the advertised list when one exists."""
         available = self.info.model_ids
+        if available and model_id not in available and self.engine == "v3":
+            # The v3 engine may still be delivering its catalogue (see apply_config_options).
+            await self.wait_for(
+                lambda info: model_id in info.model_ids, timeout=self.catalogue_settle
+            )
+            available = self.info.model_ids
         if available and model_id not in available:
             raise ACPRemoteError(
                 -32602,
@@ -227,29 +238,58 @@ class Session:
     async def set_effort(self, level: str) -> None:
         """Change reasoning effort on a live session.
 
-        Uses an ``effort`` config option when the engine exposes one; otherwise
-        falls back to the Kiro v2 engine's ``/effort`` slash command delivered
-        as a prompt. Raises :class:`EffortNotSupported` when neither works.
+        Uses the engine's effort config option when it exposes one (v3 on kiro-cli 3.x:
+        ``effortLevel``, whose values depend on the selected model); otherwise the Kiro
+        v2 engine's ``commands/execute`` request, then its ``/effort`` slash command
+        delivered as a prompt. A level the model does not offer is replaced by the
+        nearest one it does (``none`` -> ``low`` on Claude models, ``xhigh`` -> ``max``
+        on CLIs that predate it); ``self.effort`` holds the level actually applied.
+        Raises :class:`EffortNotSupported` when nothing works.
         """
         level = normalize_effort(level)
-        option = self.info.config_option("effort", category="thought_level")
+        option = self.info.config_option("effortLevel", category="thought_level")
+        if option is None:
+            option = self.info.config_option("effort")
         if option is not None:
-            await self.set_config_option(option.id, level)
-            self.effort = level
+            applied = nearest_effort(level, option.values) if option.values else level
+            await self.set_config_option(option.id, applied)
+            current = self.info.config_option(option.id)
+            # KAS ignores a value it does not accept and answers with the unchanged option.
+            if current is not None and current.current_value not in (None, applied):
+                raise EffortNotSupported(
+                    f"Model {self.model_id!r} did not accept effort {applied!r} "
+                    f"(still {current.current_value!r})"
+                )
+            self.effort = applied
             return
         if self.engine == "v3":
             # KAS treats slash commands as ordinary chat; without an effort option there is no API.
             raise EffortNotSupported(
                 f"The v3 engine exposes no effort setting for model {self.model_id!r}"
             )
-        if await self._effort_command(level):
-            self.effort = level
-            return
-        result = await self.prompt_text(f"/effort {level}", timeout=60)
-        reply = result.text.strip()
-        if result.ok and ("effort set to" in reply.lower() or reply.lower() == "ok"):
-            self.effort = level
-            return
+        candidates = [level]
+        fallback = EFFORT_FALLBACKS.get(level)
+        if fallback:
+            candidates.append(fallback)
+        rejection: EffortNotSupported | None = None
+        for candidate in candidates:
+            try:
+                if await self._effort_command(candidate):
+                    self.effort = candidate
+                    return
+            except EffortNotSupported as error:
+                rejection = error
+                continue
+            break  # the agent lacks commands/execute: use the prompt form
+        else:
+            assert rejection is not None
+            raise rejection
+        for candidate in candidates:
+            result = await self.prompt_text(f"/effort {candidate}", timeout=60)
+            reply = result.text.strip()
+            if result.ok and ("effort set to" in reply.lower() or reply.lower() == "ok"):
+                self.effort = candidate
+                return
         raise EffortNotSupported(reply or f"Agent did not accept effort level {level!r}")
 
     async def _effort_command(self, level: str) -> bool:
@@ -277,11 +317,13 @@ class Session:
             LOG.info("commands/execute did not answer; falling back to the /effort prompt")
             return False
         text = ""
+        failed = False
         if isinstance(result, dict):
             text = str(result.get("text") or result.get("message") or "")
+            failed = result.get("success") is False
         lowered = text.lower()
-        if "invalid" in lowered or "error" in lowered or "unknown" in lowered:
-            raise EffortNotSupported(text.strip())
+        if failed or "invalid" in lowered or "error" in lowered or "unknown" in lowered:
+            raise EffortNotSupported(text.strip() or f"Agent rejected effort level {level!r}")
         return True
 
     # ------------------------------------------------------------------ prompting
@@ -525,18 +567,35 @@ def _content_text(update: JSON) -> str:
 
 
 def normalize_effort(level: str) -> str:
-    """Map OpenAI/Anthropic effort names onto Kiro's ``low|medium|high|max`` scale."""
-    value = str(level).strip().lower()
+    """Map OpenAI/Anthropic effort names onto Kiro's ``none|low|medium|high|xhigh|max`` scale."""
+    value = str(level).strip().lower().replace("-", "_")
     aliases = {
         "minimal": "low",
-        "none": "low",
-        "xhigh": "max",
-        "extra_high": "max",
+        "off": "none",
+        "extra_high": "xhigh",
+        "x_high": "xhigh",
         "maximum": "max",
     }
     value = aliases.get(value, value)
-    if value not in ("low", "medium", "high", "max"):
+    if value not in EFFORT_LEVELS:
         raise ValueError(
-            f"Unknown effort level {level!r}; expected one of low, medium, high, xhigh, max"
+            f"Unknown effort level {level!r}; expected one of {', '.join(EFFORT_LEVELS)}"
         )
     return value
+
+
+def nearest_effort(level: str, available: list[str]) -> str:
+    """``level`` if the model offers it, else the closest offered level (ties go higher)."""
+    if level in available or level not in EFFORT_LEVELS:
+        return level
+    index = EFFORT_LEVELS.index(level)
+    ranked = [candidate for candidate in available if candidate in EFFORT_LEVELS]
+    if not ranked:
+        return level
+    return min(
+        ranked,
+        key=lambda candidate: (
+            abs(EFFORT_LEVELS.index(candidate) - index),
+            -EFFORT_LEVELS.index(candidate),
+        ),
+    )

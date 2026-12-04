@@ -61,6 +61,7 @@ async def test_set_model_and_mode(workspace: Path, engine: str) -> None:
         assert session.mode_id == "kiro_planner"
         result = await session.prompt_text("anything")
         assert result.text.startswith("[claude-sonnet-4.6]")
+        session.catalogue_settle = 0.2
         with pytest.raises(ACPRemoteError, match="Unknown model"):
             await session.set_model("nope")
 
@@ -68,16 +69,93 @@ async def test_set_model_and_mode(workspace: Path, engine: str) -> None:
 async def test_effort(workspace: Path, engine: str) -> None:
     async with make_agent(workspace, engine) as agent:
         session = await agent.new_session()
-        if engine == "v2":
-            await session.set_effort("xhigh")
-            assert session.effort == "max"
-            # Applied through _kiro.dev/commands/execute, not a prompt turn.
-            assert (await session.prompt_text("echo: ping")).text == "ping"
-            with pytest.raises(ValueError, match="Unknown effort level"):
-                await session.set_effort("medium-rare")
-        else:
-            with pytest.raises(EffortNotSupported):
+        await session.set_effort("xhigh")
+        assert session.effort == "xhigh"
+        # Applied without a prompt turn (config option on v3, commands/execute on v2).
+        assert (await session.prompt_text("echo: ping")).text == "ping"
+        # A level the model lacks becomes the nearest one it offers.
+        await session.set_effort("none")
+        assert session.effort == "low"
+        await session.set_effort("minimal")
+        assert session.effort == "low"
+        with pytest.raises(ValueError, match="Unknown effort level"):
+            await session.set_effort("medium-rare")
+        if engine == "v3":
+            assert session.info.config_option("effortLevel").current_value == "low"
+            # The effort option follows the model; one without it reports the gap.
+            await session.set_model("gpt-5.6-terra")
+            with pytest.raises(EffortNotSupported, match="no effort setting"):
                 await session.set_effort("high")
+
+
+def test_nearest_effort() -> None:
+    from kiro_acp.acp.session import nearest_effort, normalize_effort
+
+    claude = ["low", "medium", "high", "xhigh", "max"]
+    assert nearest_effort("none", claude) == "low"
+    assert nearest_effort("xhigh", claude) == "xhigh"
+    assert nearest_effort("xhigh", ["low", "medium", "high", "max"]) == "max"
+    assert nearest_effort("max", ["low", "medium"]) == "medium"
+    assert nearest_effort("high", []) == "high"
+    assert normalize_effort("Extra-High") == "xhigh" and normalize_effort("none") == "none"
+
+
+def test_launch_flags_per_engine() -> None:
+    v2 = KiroLaunchOptions(engine="v2", effort="high", trust_tools=["fs_read"]).command()
+    assert v2[v2.index("--effort") + 1] == "high" and "--trust-tools" in v2
+    # Levels older CLIs or some models reject are applied per session, not at launch.
+    assert "--effort" not in KiroLaunchOptions(engine="v2", effort="xhigh").command()
+    assert "--effort" not in KiroLaunchOptions(engine="v2", effort="none").command()
+    # kiro-cli 3.x refuses to start v3 with any v2-only flag.
+    v3 = KiroLaunchOptions(
+        engine="v3", model="m", effort="high", agent="a", trust_all_tools=True, trust_tools=["x"]
+    ).command()
+    assert v3 == ["kiro-cli", "acp", "--agent-engine", "v3", "--auth-method", "cli"]
+
+
+async def test_v2_launch_effort_outside_flag_is_applied_per_session(
+    workspace: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("FAKE_ACP_ENGINE", "v2")
+    agent = KiroAgent(
+        KiroLaunchOptions(engine="v2", raw_command=fake_agent_command(), effort="xhigh"),
+        cwd=workspace,
+    )
+    async with agent:
+        session = await agent.new_session()
+        assert session.effort == "xhigh" and not session.effort_error
+
+
+async def test_v3_partial_catalogue_is_completed_by_update(workspace: Path, monkeypatch) -> None:
+    """kiro-cli 3.8: session/new may list only the current model; the rest follows in an update."""
+    monkeypatch.setenv("FAKE_ACP_ENGINE", "v3")
+    monkeypatch.setenv("FAKE_ACP_PARTIAL_CATALOGUE", "1")
+    async with make_agent(workspace, "v3") as agent:
+        # A model missing from the first answer is selectable once the update lands.
+        session = await agent.new_session(model="claude-sonnet-4.6")
+        assert session.model_id == "claude-sonnet-4.6" and len(session.info.model_ids) == 3
+        assert (await session.prompt_text("who")).text.startswith("[claude-sonnet-4.6]")
+        # Discovery reports the whole catalogue, not the one-model first answer.
+        info = await agent.discover()
+        assert info.model_ids == ["claude-opus-4.8", "claude-sonnet-4.6", "gpt-5.6-terra"]
+        # A model that never appears is still rejected, after the settle window.
+        other = await agent.new_session()
+        other.catalogue_settle = 0.3
+        with pytest.raises(ACPRemoteError, match="Unknown model"):
+            await other.set_model("nope")
+
+
+async def test_model_metadata_from_v3(workspace: Path, engine: str) -> None:
+    async with make_agent(workspace, engine) as agent:
+        info = await agent.discover()
+    opus = next(m for m in info.available_models if m.model_id == "claude-opus-4.8")
+    terra = next(m for m in info.available_models if m.model_id == "gpt-5.6-terra")
+    if engine == "v3":
+        assert opus.rate_multiplier == 2 and opus.default_effort == "medium"
+        assert opus.effort_levels == ["low", "medium", "high", "xhigh", "max"]
+        assert terra.effort_levels == [] and not terra.is_default
+    else:  # v2 sends id, name and description only
+        assert opus.rate_multiplier is None and opus.effort_levels == [] and opus.kiro == {}
 
 
 async def test_effort_from_launch_is_not_fatal(workspace: Path, engine: str) -> None:
@@ -87,8 +165,20 @@ async def test_effort_from_launch_is_not_fatal(workspace: Path, engine: str) -> 
     )
     async with agent:
         session = await agent.new_session()
-        if engine == "v3":
-            assert session.effort_error
+        assert session.effort == "high" and not session.effort_error
+
+
+async def test_effort_without_v3_option_is_not_fatal(workspace: Path, monkeypatch) -> None:
+    """kiro-cli 2.x KAS has no effort option: the session still starts, with a warning."""
+    monkeypatch.setenv("FAKE_ACP_ENGINE", "v3")
+    monkeypatch.setenv("FAKE_ACP_EFFORT_OPTION", "0")
+    agent = KiroAgent(
+        KiroLaunchOptions(engine="v3", raw_command=fake_agent_command(), effort="high"),
+        cwd=workspace,
+    )
+    async with agent:
+        session = await agent.new_session()
+        assert session.effort_error and session.effort is None
 
 
 async def test_tool_call_with_permission_allow(workspace: Path, engine: str) -> None:

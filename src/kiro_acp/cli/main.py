@@ -278,14 +278,28 @@ async def cmd_models(args: argparse.Namespace) -> int:
             {
                 "current": info.current_model_id,
                 "models": [
-                    m.model_dump(by_alias=True, exclude_none=True) for m in info.available_models
+                    {
+                        key: value
+                        for key, value in m.model_dump(by_alias=True, exclude_none=True).items()
+                        if value != {}
+                    }
+                    for m in info.available_models
                 ],
             }
         )
         return EXIT_OK
-    for model in info.available_models:
+    models = info.available_models
+    width = max((len(m.model_id) for m in models), default=0) + 2
+    detailed = any(m.kiro for m in models)
+    efforts = {m.model_id: ",".join(m.effort_levels) or "-" for m in models}
+    effort_width = max((len(text) for text in efforts.values()), default=0) + 2
+    for model in models:
         marker = "*" if model.model_id == info.current_model_id else " "
-        print(f"{marker} {model.model_id:<24} {model.description or ''}")
+        details = ""
+        if detailed:  # v3 engine: credit multiplier and the effort levels the model accepts
+            rate = f"{model.rate_multiplier:g}x" if model.rate_multiplier is not None else "-"
+            details = f"{rate:<7}{efforts[model.model_id]:<{effort_width}}"
+        print(f"{marker} {model.model_id:<{width}}{details}{model.description or ''}")
     return EXIT_OK
 
 
