@@ -69,13 +69,16 @@ Puts `kiro-acp` and `kiro-gateway` on your `PATH` so they run from any directory
    there means the gateway can be started from anywhere:
 
    ```bash
-   mkdir -p ~/.config/kiro-gateway
-   cp .env.example ~/.config/kiro-gateway/.env
+   kiro-gateway --init-env                     # writes ~/.config/kiro-gateway/.env
    ```
 
-   Edit it and set at least `KIRO_GATEWAY_API_KEY`, `KIRO_GATEWAY_ALLOWED_WORKSPACES`
+   The file lists every setting with its default, commented out, and a freshly generated
+   `KIRO_GATEWAY_API_KEY`. Edit it and set at least `KIRO_GATEWAY_ALLOWED_WORKSPACES`
    (the project directories scripts may point Kiro at) and `KIRO_GATEWAY_WORKSPACE` (the
-   fallback directory). `--env-file PATH` selects a different file.
+   fallback directory). `--init-env PATH` writes somewhere else (`-` prints the file); an
+   existing file is never overwritten. `--env-file PATH` selects a different file when
+   starting the gateway. `.env.example` in the repository is a shorter hand-written
+   starting point.
 
 4. Start the gateway from any directory and use the CLI in any project:
 
@@ -295,6 +298,7 @@ unauthenticated; every `/v1/*` route requires the key as `Authorization: Bearer 
 directory you start the gateway from (see `.env.example`), and the most common ones have
 flags: `--port`, `--workspace`, `--engine`, `--permissions`, `--api-key`,
 `--default-model`, `--session-mode`, `--max-concurrency`, `--log-level`, `--debug-acp`.
+`kiro-gateway --init-env [PATH]` writes a starter file with every setting.
 
 ### Connecting any client: the three things it needs
 
@@ -896,14 +900,17 @@ its live Kiro session.
 ### Configuration reference
 
 All settings are environment variables with the `KIRO_GATEWAY_` prefix (a `.env` file in
-the working directory is also read). The most important ones:
+the working directory is also read). `kiro-gateway --init-env` writes a file that lists
+every one with its default. The most important ones:
 
 | Variable | Default | Description |
 |---|---|---|
 | `KIRO_GATEWAY_WORKSPACE` | current directory | Fallback directory for agent-mode requests that send no `X-Kiro-Workspace`. Point it at a project or a scratch directory, not the gateway checkout. Harness clients run their own tools in their own directory and are unaffected. |
 | `KIRO_GATEWAY_ALLOWED_WORKSPACES` | empty | Glob patterns (e.g. `/Users/me/code/*`, `/srv/repos/**`) a request may select with `X-Kiro-Workspace` / `kiro.workspace`. Set this for any gateway that serves scripts or curl; empty disables per-request workspaces. |
 | `KIRO_GATEWAY_API_KEY` | empty | Key required on `/v1/*`. Empty means no authentication. |
-| `KIRO_GATEWAY_HOST` / `PORT` | `127.0.0.1` / `8000` | Bind address. |
+| `KIRO_GATEWAY_API_KEYS` | empty | Additional accepted keys (comma-separated), e.g. one per client. |
+| `KIRO_GATEWAY_HOST` / `KIRO_GATEWAY_PORT` | `127.0.0.1` / `8000` | Bind address and port. |
+| `KIRO_GATEWAY_CORS_ORIGINS` | empty | Origins allowed to call the gateway from a browser (comma-separated). Empty disables CORS. |
 | `KIRO_GATEWAY_CLI` | `kiro-cli` | Kiro executable. |
 | `KIRO_GATEWAY_ENGINE` | `v3` | Kiro agent engine. |
 | `KIRO_GATEWAY_AGENT` | Kiro default | Default Kiro agent (ACP mode). |
@@ -944,6 +951,7 @@ the working directory is also read). The most important ones:
 | `KIRO_GATEWAY_VALIDATE_JSON_OUTPUT` | `true` | Validate structured-output replies against the JSON schema and retry once (non-streaming). |
 | `KIRO_GATEWAY_EXPOSE_THOUGHTS` | `true` | Forward Kiro's thinking. |
 | `KIRO_GATEWAY_USAGE_ESTIMATES` | `true` | Estimated token counts. |
+| `KIRO_GATEWAY_MAX_PROMPT_CHARS` | `2000000` | Reject prompts larger than this many characters. |
 | `KIRO_GATEWAY_MAX_IMAGE_BYTES` | `5242880` | Reject image inputs larger than this (decoded bytes) with `400 image_too_large`; an oversized image can wedge a Kiro session. `0` disables. Images are dropped with a note when the agent does not advertise image input. |
 | `KIRO_GATEWAY_MCP_SERVERS` | empty | MCP server catalogue for agent-mode requests: inline JSON or a file path in the `mcpServers` shape (stdio or `http`/`sse`). |
 | `KIRO_GATEWAY_MCP_SERVERS_DEFAULT` | empty | Catalogue names attached to every agent-mode turn. |
@@ -954,7 +962,7 @@ the working directory is also read). The most important ones:
 | `KIRO_GATEWAY_CODEX_TOOL_MODE` | `direct` | Tool style that catalogue selects for Codex: `direct` function tools or `code` mode. |
 | `KIRO_GATEWAY_METRICS` | `true` | Serve Prometheus metrics at `/metrics` (same authentication as `/v1`). |
 | `KIRO_GATEWAY_DASHBOARD` | `true` | Serve the live dashboard at `/dashboard` (data from `/v1/kiro/stats`, which needs the key). |
-| `KIRO_GATEWAY_SERVE_FS` / `SERVE_TERMINAL` | `false` | Offer client file-system / terminal capabilities to Kiro. |
+| `KIRO_GATEWAY_SERVE_FS` / `KIRO_GATEWAY_SERVE_TERMINAL` | `false` | Offer client file-system / terminal capabilities to Kiro. |
 | `KIRO_GATEWAY_DEBUG_ACP` | `false` | Log raw ACP traffic. |
 | `KIRO_GATEWAY_LOG_LEVEL` | `info` | Log level. |
 

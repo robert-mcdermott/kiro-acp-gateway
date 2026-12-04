@@ -9,7 +9,8 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
-from typing import Annotated, Literal
+import textwrap
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -130,16 +131,24 @@ class Settings(BaseSettings):
     )
 
     # --- HTTP ----------------------------------------------------------------
-    host: str = "127.0.0.1"
-    port: int = 8000
+    host: str = Field(
+        default="127.0.0.1",
+        description="Bind address; 127.0.0.1 keeps the gateway local, 0.0.0.0 exposes it to the network",
+    )
+    port: int = Field(default=8000, description="Port to listen on")
     api_key: str = Field(
         default="", description="Bearer / x-api-key required by API routes when set"
     )
     api_keys: Annotated[list[str], NoDecode] = Field(
         default_factory=list, description="Additional accepted API keys"
     )
-    cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
-    log_level: str = "info"
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        description="Origins allowed to call the gateway from a browser (CORS); empty disables CORS",
+    )
+    log_level: str = Field(
+        default="info", description="Log level: debug, info, warning, error or critical"
+    )
     debug_acp: bool = Field(default=False, description="Log raw ACP traffic")
 
     # --- streaming -----------------------------------------------------------
@@ -269,6 +278,11 @@ class Settings(BaseSettings):
             raise ValueError("engine must be v3, v2, or v1")
         return value
 
+    @field_validator("agent", "effort", "default_model", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
     @field_validator("workspace")
     @classmethod
     def _abs_workspace(cls, value: str) -> str:
@@ -333,3 +347,180 @@ class Settings(BaseSettings):
             ):
                 return target
         return None
+
+
+# --- starter env file ---------------------------------------------------------
+
+ENV_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("HTTP", ("host", "port", "api_key", "api_keys", "cors_origins", "rate_limit_rpm")),
+    (
+        "Kiro process",
+        ("cli", "engine", "workspace", "allowed_workspaces", "agent", "effort"),
+    ),
+    (
+        "Models",
+        (
+            "default_model",
+            "model_fallback",
+            "model_aliases",
+            "model_alias_style",
+            "models_cache_ttl",
+        ),
+    ),
+    (
+        "Permissions (agent mode: scripts and curl calls without client tools)",
+        (
+            "permissions",
+            "permission_rules",
+            "allow_permission_override",
+            "serve_fs",
+            "serve_terminal",
+        ),
+    ),
+    (
+        "Client-defined tools (coding harnesses such as Claude Code, Codex, OpenCode)",
+        (
+            "tool_mode",
+            "mcp_batch_window",
+            "harness_permissions",
+            "harness_engine",
+            "harness_workspace",
+            "harness_agent",
+            "harness_agent_mcp",
+            "provision_harness_agent",
+        ),
+    ),
+    (
+        "MCP servers and inline agents (agent mode)",
+        (
+            "mcp_servers",
+            "mcp_servers_default",
+            "mcp_discovery",
+            "allow_request_mcp_servers",
+            "allow_request_agents",
+        ),
+    ),
+    (
+        "Sessions and execution",
+        (
+            "session_mode",
+            "session_idle_ttl",
+            "max_sessions",
+            "delete_sessions",
+            "max_concurrency",
+            "timeout",
+            "queue_timeout",
+            "stall_timeout",
+            "stall_recoveries",
+            "shutdown_grace",
+        ),
+    ),
+    (
+        "Output and translation",
+        (
+            "tool_activity",
+            "tool_activity_detail",
+            "expose_thoughts",
+            "usage_estimates",
+            "enforce_max_tokens",
+            "validate_json_output",
+            "sanitize_system",
+            "max_prompt_chars",
+            "max_image_bytes",
+            "sse_keepalive",
+        ),
+    ),
+    ("Codex", ("codex_catalog", "codex_tool_mode")),
+    (
+        "Observability and debugging",
+        (
+            "metrics",
+            "dashboard",
+            "audit_records",
+            "warmup",
+            "log_level",
+            "debug_acp",
+            "record_frames",
+        ),
+    ),
+)
+
+# Settings written uncommented, because a new install has to look at them.
+ENV_ACTIVE = ("host", "port", "api_key")
+
+# Shown instead of an empty or machine-specific default, as something to edit.
+ENV_EXAMPLES = {
+    "workspace": "~/code/scratch",
+    "allowed_workspaces": "~/code/*",
+    "api_keys": "second-key,third-key",
+    "cors_origins": "http://localhost:3000",
+    "model_aliases": "gpt-4*=gpt-5.6-terra",
+    "permission_rules": "allow:kind=read,search,fetch",
+    "mcp_servers": "~/.config/kiro-gateway/mcp.json",
+    "mcp_servers_default": "github,filesystem",
+    "record_frames": "~/.cache/kiro-gateway/frames",
+}
+
+ENV_NOTES = {
+    "workspace": "Default: the directory the gateway is started in.",
+    "default_model": "Default: Kiro's own default model. `kiro-acp models` lists the ids.",
+    "effort": "Default: each model's own default. Levels: none, low, medium, high, xhigh, max.",
+    "agent": "Default: Kiro's default agent.",
+}
+
+
+def env_value(value: Any) -> str:
+    """A setting's value as it is written in an env file."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, dict):
+        return ",".join(f"{key}={target}" for key, target in value.items())
+    if isinstance(value, (list, tuple, set)):
+        return ",".join(str(item) for item in value)
+    return str(value)
+
+
+def starter_env(*, api_key: str = "") -> str:
+    """A commented env file listing every setting with its default.
+
+    Only ``ENV_ACTIVE`` settings are uncommented, so loading the file unchanged gives the
+    defaults plus ``api_key``.
+    """
+    prefix = Settings.model_config["env_prefix"]
+    lines = [
+        "# kiro-gateway configuration.",
+        "#",
+        "# The gateway reads .env in the directory it is started in, else",
+        "# ~/.config/kiro-gateway/.env, else the file named with --env-file.",
+        "# Commented lines show the default (or an example): uncomment a line to change it.",
+        "# `kiro-gateway --print-config` shows what is in effect.",
+        "#",
+        "# Never name a variable KIRO_<X> without the GATEWAY_ part: kiro-cli reads those",
+        "# itself, and KIRO_API_KEY in particular breaks Kiro's own sign-in.",
+    ]
+    listed = [name for _, names in ENV_SECTIONS for name in names]
+    sections = list(ENV_SECTIONS)
+    unlisted = tuple(name for name in Settings.model_fields if name not in listed)
+    if unlisted:
+        sections.append(("Other", unlisted))
+    for title, names in sections:
+        lines += ["", "", f"# --- {title} " + "-" * max(3, 78 - len(title))]
+        for name in names:
+            field = Settings.model_fields[name]
+            default = field.get_default(call_default_factory=name != "workspace")
+            default_text = "" if name == "workspace" else env_value(default)
+            comment = field.description or name.replace("_", " ").capitalize()
+            lines.append("")
+            lines += textwrap.wrap(comment, 86, initial_indent="# ", subsequent_indent="# ")
+            if name in ENV_NOTES:
+                lines.append(f"# {ENV_NOTES[name]}")
+            elif name in ENV_EXAMPLES:
+                lines.append(
+                    f"# Default: {default_text or 'empty'}. The value below is an example."
+                )
+            value = api_key if name == "api_key" else ENV_EXAMPLES.get(name, default_text)
+            marker = "" if name in ENV_ACTIVE else "#"
+            lines.append(f"{marker}{prefix}{name.upper()}={value}")
+    return "\n".join(lines) + "\n"
