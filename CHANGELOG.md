@@ -46,7 +46,6 @@ verified with kiro-cli 2.22 and Codex 0.154). Details of what Kiro changed are i
   `kiro.effort` reports what was applied. Effort now works on the v3 engine (kiro-cli 3.x).
 - `/v1/models` entries carry `kiro.rate_multiplier`, `kiro.effort_levels`, and
   `kiro.default_effort` (v3 engine); `kiro-acp models` prints the same.
-
 - `kiro-gateway --init-env [PATH]` writes a starter env file: every setting with its
   description and default (commented out) and a generated API key. It defaults to
   `~/.config/kiro-gateway/.env`, prints with `-`, creates the file with mode 0600 and
