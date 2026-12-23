@@ -24,6 +24,7 @@ from kiro_acp.gateway.protocols import (
     openai_responses,
 )
 from kiro_acp.gateway.ratelimit import RateLimiter
+from kiro_acp.gateway.relay import ClientGone
 
 LOG = logging.getLogger("kiro_acp.gateway")
 
@@ -253,7 +254,7 @@ def create_app(settings: Settings | None = None, *, backend: KiroBackend | None 
 
     @app.exception_handler(GatewayError)
     async def gateway_error(request: Request, error: GatewayError):
-        backend.metrics.record_error(error.code or "error", error.status)
+        backend.record_failure(error, where=request.url.path)
         if error.status >= 500:
             LOG.error(
                 "%s %s -> %s: %s", request.method, request.url.path, error.status, error.message
@@ -268,6 +269,11 @@ def create_app(settings: Settings | None = None, *, backend: KiroBackend | None 
             status_code=error.status,
             headers=headers or None,
         )
+
+    @app.exception_handler(ClientGone)
+    async def client_gone(request: Request, error: ClientGone):
+        LOG.info("%s %s: client disconnected; turn stopped", request.method, request.url.path)
+        return PlainTextResponse("client disconnected", status_code=499)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError):

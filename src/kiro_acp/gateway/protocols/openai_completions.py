@@ -12,17 +12,21 @@ from fastapi.responses import JSONResponse
 from kiro_acp.gateway.backend import GatewayError, KiroBackend, TurnOptions
 from kiro_acp.gateway.conversation import JSON, Conversation, Message, TextPart
 from kiro_acp.gateway.protocols.common import (
+    finished_turn,
     header_options,
+    in_stream_failure,
     int_or_none,
     new_id,
     now,
     read_json,
     sse,
     sse_response,
+    start_stream,
     stop_list,
     stream_error_body,
 )
 from kiro_acp.gateway.protocols.openai_chat import finish_reason, usage_json
+from kiro_acp.gateway.relay import TurnStream
 from kiro_acp.gateway.turn import OutputDone, OutputText
 
 LOG = logging.getLogger("kiro_acp.gateway.openai_completions")
@@ -70,24 +74,24 @@ def make_router(backend_dep, auth_dep) -> APIRouter:
         display_model = model_name or model or "kiro"
 
         if body.get("stream"):
+            turn = await start_stream(backend, conversation, opts)
             return sse_response(
+                turn,
                 stream_completion(
-                    backend, conversation, opts, completion_id, created, display_model, echo, prompt
+                    turn,
+                    backend,
+                    conversation,
+                    opts,
+                    completion_id,
+                    created,
+                    display_model,
+                    echo,
+                    prompt,
                 ),
                 keepalive=backend.settings.sse_keepalive,
             )
 
-        text = ""
-        done: OutputDone | None = None
-        async with aclosing(backend.run(conversation, opts)) as events:
-            async for event in events:
-                if isinstance(event, OutputText):
-                    text += event.text
-                elif isinstance(event, OutputDone):
-                    done = event
-        assert done is not None
-        if done.finish == "error":
-            raise GatewayError.from_kiro(done.error or "Kiro turn failed")
+        done = await finished_turn(request, backend, conversation, opts)
         return JSONResponse(
             {
                 "id": completion_id,
@@ -96,7 +100,7 @@ def make_router(backend_dep, auth_dep) -> APIRouter:
                 "model": display_model,
                 "choices": [
                     {
-                        "text": (prompt if echo else "") + text,
+                        "text": (prompt if echo else "") + done.text,
                         "index": 0,
                         "logprobs": None,
                         "finish_reason": finish_reason(done.finish),
@@ -111,6 +115,7 @@ def make_router(backend_dep, auth_dep) -> APIRouter:
 
 
 async def stream_completion(
+    turn: TurnStream,
     backend: KiroBackend,
     conversation: Conversation,
     opts: TurnOptions,
@@ -134,17 +139,19 @@ async def stream_completion(
     if echo:
         yield chunk(prompt)
     try:
-        async with aclosing(backend.run(conversation, opts)) as events:
+        async with aclosing(turn) as events:
             async for event in events:
                 if isinstance(event, OutputText) and event.text:
                     yield chunk(event.text)
                 elif isinstance(event, OutputDone):
                     if event.finish == "error":
-                        yield sse(stream_error_body(event.error or "Kiro turn failed"))
+                        yield sse(
+                            stream_error_body(
+                                in_stream_failure(backend, opts, event.error or "Kiro turn failed")
+                            )
+                        )
                     else:
                         yield chunk("", finish_reason(event.finish))
     except GatewayError as error:
-        yield sse(
-            {"error": {"message": error.message, "type": error.error_type, "code": error.code}}
-        )
+        yield sse(stream_error_body(in_stream_failure(backend, opts, error)))
     yield "data: [DONE]\n\n"

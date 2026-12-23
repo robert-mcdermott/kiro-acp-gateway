@@ -9,8 +9,11 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
+from collections.abc import Coroutine
+from typing import Any
 
 from kiro_acp import __version__
 from kiro_acp.acp import (
@@ -225,6 +228,35 @@ async def cmd_prompt(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+async def _interruptible(session: Session, turn: Coroutine[Any, Any, TurnResult]) -> None:
+    """Run a chat turn; Ctrl-C cancels the turn, not the chat (twice abandons it).
+
+    asyncio turns Ctrl-C into a cancellation of the whole program, so ``except
+    KeyboardInterrupt`` around the turn never fires.
+    """
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(turn)
+    presses = 0
+    cancelling: list[asyncio.Task[None]] = []  # keeps the task referenced
+
+    def interrupt() -> None:
+        nonlocal presses
+        presses += 1
+        if presses == 1:
+            print("\n[cancelling; Ctrl-C again to stop waiting]", file=sys.stderr)
+            cancelling.append(loop.create_task(session.cancel()))
+        else:
+            task.cancel()
+
+    previous = signal.signal(signal.SIGINT, lambda *_: loop.call_soon_threadsafe(interrupt))
+    try:
+        await asyncio.wait({task})
+        if not task.cancelled():
+            task.result()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 async def cmd_chat(args: argparse.Namespace) -> int:
     if args.output == "json":
         print("chat supports --output text or jsonl", file=sys.stderr)
@@ -263,10 +295,7 @@ async def cmd_chat(args: argparse.Namespace) -> int:
                 except (ACPError, ValueError) as error:
                     print(f"[error] {error}", file=sys.stderr)
                 continue
-            try:
-                await _run_turn(session, build_prompt_blocks(line, args), args)
-            except KeyboardInterrupt:
-                await session.cancel()
+            await _interruptible(session, _run_turn(session, build_prompt_blocks(line, args), args))
     return EXIT_OK
 
 
@@ -508,8 +537,6 @@ def find_orphaned_agents() -> list[tuple[int, str]]:
 
 
 def kill_processes(pids: list[int]) -> int:
-    import signal
-
     killed = 0
     for pid in pids:
         try:

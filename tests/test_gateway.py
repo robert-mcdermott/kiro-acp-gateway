@@ -414,11 +414,20 @@ async def test_chat_backend_error_shape(client: httpx.AsyncClient) -> None:
         "/v1/chat/completions",
         json={"model": "x", "messages": [{"role": "user", "content": "error"}], "stream": True},
     )
+    # Nothing was streamed yet, so the failure is a real status that SDKs retry.
+    assert streamed.status_code == 502 and streamed.json()["error"]["type"] == "api_error"
+    client.app.state.backend.settings.stream_start_grace = 0  # type: ignore[attr-defined]
+    streamed = await client.post(
+        "/v1/chat/completions",
+        json={"model": "x", "messages": [{"role": "user", "content": "error"}], "stream": True},
+    )
     events = sse_events(streamed.text)
     assert (
         any(isinstance(e[1], dict) and "error" in e[1] for e in events)
         and events[-1][1] == "[DONE]"
     )
+    recent = client.app.state.backend.stats()["failures"]  # type: ignore[attr-defined]
+    assert [f["where"] for f in recent] == ["stream", *["/v1/chat/completions"] * 2]
 
 
 async def test_chat_reasoning_and_thoughts(client: httpx.AsyncClient) -> None:
@@ -636,12 +645,7 @@ async def test_error_classification_and_retry_after(client: httpx.AsyncClient) -
             "stream": True,
         },
     )
-    errors = [
-        e[1]["error"]
-        for e in sse_events(streamed.text)
-        if isinstance(e[1], dict) and "error" in e[1]
-    ]
-    assert errors and errors[0]["code"] == "kiro_timeout"
+    assert streamed.status_code == 504 and streamed.json()["error"]["code"] == "kiro_timeout"
 
 
 async def test_stop_sequences_enforced(client: httpx.AsyncClient) -> None:
@@ -1994,9 +1998,7 @@ async def test_identical_conversations_keep_distinct_pending_turns(
     calls = [r.json()["choices"][0]["message"]["tool_calls"][0] for r in (first, second)]
     assert calls[0]["id"] != calls[1]["id"]  # two Kiro processes, two bridge sessions
     backend = mcp_client.app.state.backend  # type: ignore[attr-defined]
-    assert backend.health()["live_sessions"] == 1, "one pooled per fingerprint, the other closed"
-    # The surviving pending turn only continues with its own call id; the other id gets a
-    # fresh session instead of a synthetic 'no result' answer.
+    assert backend.health()["live_sessions"] == 2, "each waits for its own tool result"
     for response, call in zip((first, second), calls, strict=True):
         follow = await mcp_client.post(
             "/v1/chat/completions",
@@ -2011,6 +2013,7 @@ async def test_identical_conversations_keep_distinct_pending_turns(
         )
         assert follow.status_code == 200, follow.text
         assert "No result was provided" not in follow.text
+        assert follow.json()["kiro"]["reused_session"] is True
 
 
 async def test_displaced_session_is_closed_not_orphaned(client: httpx.AsyncClient) -> None:
@@ -2226,6 +2229,7 @@ async def test_keepalive_wrapper_closes_source_cleanly() -> None:
     got = [await wrapper.__anext__(), await wrapper.__anext__()]
     assert got == ["a", ": ping"]
     await wrapper.aclose()  # used to raise "aclose(): asynchronous generator is already running"
+    await asyncio.sleep(0.05)  # the source finishes on its own, not inside the response
     assert closed == [True]
 
 
@@ -2329,6 +2333,7 @@ async def test_metrics_endpoint(client: httpx.AsyncClient) -> None:
 
 
 async def test_responses_streaming_error(client: httpx.AsyncClient) -> None:
+    client.app.state.backend.settings.stream_start_grace = 0  # type: ignore[attr-defined]
     response = await client.post(
         "/v1/responses", json={"model": "x", "input": "error", "stream": True}
     )

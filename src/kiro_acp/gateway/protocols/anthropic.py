@@ -27,15 +27,19 @@ from kiro_acp.gateway.conversation import (
     add_instruction,
 )
 from kiro_acp.gateway.protocols.common import (
+    finished_turn,
     header_options,
     image_from_data_url,
+    in_stream_failure,
     int_or_none,
     new_id,
     read_json,
     sse,
     sse_response,
+    start_stream,
     stop_list,
 )
+from kiro_acp.gateway.relay import TurnStream
 from kiro_acp.gateway.turn import (
     OutputDone,
     OutputText,
@@ -318,32 +322,17 @@ def make_router(backend_dep, auth_dep) -> APIRouter:
         display_model = model_name or model or "kiro"
 
         if body.get("stream"):
+            turn = await start_stream(backend, conversation, opts)
             return sse_response(
+                turn,
                 stream_messages(
-                    backend, conversation, opts, message_id, display_model, show_thoughts
+                    turn, backend, conversation, opts, message_id, display_model, show_thoughts
                 ),
                 keepalive=backend.settings.sse_keepalive,
                 ping=sse({"type": "ping"}, "ping"),
             )
 
-        text = ""
-        thoughts = ""
-        calls: list[ToolCallPart] = []
-        done: OutputDone | None = None
-        async with aclosing(backend.run(conversation, opts)) as events:
-            async for event in events:
-                match event:
-                    case OutputText(text=chunk):
-                        text += chunk
-                    case OutputThought(text=chunk):
-                        thoughts += chunk
-                    case OutputToolCall(call=call):
-                        calls.append(call)
-                    case OutputDone():
-                        done = event
-        assert done is not None
-        if done.finish == "error":
-            raise GatewayError.from_kiro(done.error or "Kiro turn failed")
+        done = await finished_turn(request, backend, conversation, opts)
         text, thoughts, calls = done.text, done.thoughts, done.tool_calls
         content: list[JSON] = []
         if thoughts and show_thoughts:
@@ -385,6 +374,7 @@ def make_router(backend_dep, auth_dep) -> APIRouter:
 
 
 async def stream_messages(
+    turn: TurnStream,
     backend: KiroBackend,
     conversation: Conversation,
     opts: TurnOptions,
@@ -434,7 +424,7 @@ async def stream_messages(
     )
     yield sse({"type": "ping"}, "ping")
     try:
-        async with aclosing(backend.run(conversation, opts)) as events:
+        async with aclosing(turn) as events:
             async for event in events:
                 match event:
                     case OutputThought(text=chunk):
@@ -491,17 +481,7 @@ async def stream_messages(
                         if open_block is not None:
                             yield stop_block()
                         if finish == "error":
-                            yield sse(
-                                {
-                                    "type": "error",
-                                    "error": {
-                                        "type": "api_error",
-                                        "message": error or "Kiro turn failed",
-                                    },
-                                },
-                                "error",
-                            )
-                            return
+                            raise GatewayError.from_kiro(error or "Kiro turn failed")
                         if index < 0:
                             yield start_block({"type": "text", "text": ""})
                             yield stop_block()
@@ -523,6 +503,7 @@ async def stream_messages(
                         )
                         yield sse({"type": "message_stop"}, "message_stop")
     except GatewayError as gw_error:
+        in_stream_failure(backend, opts, gw_error)
         yield sse(
             {"type": "error", "error": {"type": gw_error.error_type, "message": gw_error.message}},
             "error",

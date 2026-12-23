@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import contextlib
 import copy
 import json
+import logging
 import re
 import time
 import uuid
@@ -14,10 +15,15 @@ from typing import Any
 
 from fastapi import Request
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
-from kiro_acp.gateway.backend import GatewayError, TurnOptions
-from kiro_acp.gateway.conversation import JSON, ImagePart, ToolCallPart, ToolDef
+from kiro_acp.gateway.backend import GatewayError, KiroBackend, TurnOptions
+from kiro_acp.gateway.conversation import JSON, Conversation, ImagePart, ToolCallPart, ToolDef
 from kiro_acp.gateway.inline_agent import InlineAgentError, parse_inline_agent
+from kiro_acp.gateway.relay import TurnStream
+from kiro_acp.gateway.turn import OutputDone
+
+LOG = logging.getLogger("kiro_acp.gateway.protocols")
 
 _DATA_URL_RE = re.compile(
     r"^data:(?P<mime>[\w.+-]+/[\w.+-]+)?(?:;charset=[\w-]+)?;base64,(?P<data>.+)$", re.DOTALL
@@ -45,12 +51,75 @@ def sse(data: Any, event: str | None = None) -> str:
     return f"data: {payload}\n\n"
 
 
+class TurnResponse(StreamingResponse):
+    """A streaming response that stops its turn when the client leaves, however it leaves."""
+
+    def __init__(self, turn: TurnStream, content: AsyncIterator[str]) -> None:
+        super().__init__(content, media_type="text/event-stream", headers=SSE_HEADERS)
+        self.turn = turn
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Also covers a client that left before the first byte, when the body generator
+            # never started and so never gets to clean up.
+            await self.turn.aclose()
+
+
 def sse_response(
-    generator: AsyncIterator[str], *, keepalive: float = 0.0, ping: str = ": keepalive\n\n"
+    turn: TurnStream,
+    generator: AsyncIterator[str],
+    *,
+    keepalive: float = 0.0,
+    ping: str = ": keepalive\n\n",
 ) -> StreamingResponse:
     if keepalive and keepalive > 0:
         generator = with_keepalive(generator, keepalive, ping)
-    return StreamingResponse(generator, media_type="text/event-stream", headers=SSE_HEADERS)
+    return TurnResponse(turn, generator)
+
+
+async def start_stream(
+    backend: KiroBackend, conversation: Conversation, opts: TurnOptions
+) -> TurnStream:
+    """Start a turn and wait briefly for its first event.
+
+    A turn that fails right away raises here, while the response can still carry a real
+    status code and ``Retry-After``; SDKs do not retry an error sent inside a stream.
+    """
+    turn = backend.open_turn(conversation, opts)
+    try:
+        await turn.prime(backend.settings.stream_start_grace)
+        if turn.first_error is not None:
+            raise GatewayError.from_kiro(turn.first_error)
+    except BaseException:
+        await turn.aclose()
+        raise
+    return turn
+
+
+async def finished_turn(
+    request: Request, backend: KiroBackend, conversation: Conversation, opts: TurnOptions
+) -> OutputDone:
+    """Run a turn for a non-streaming reply; stops it if the client disconnects."""
+    done = await backend.open_turn(conversation, opts).result(request.is_disconnected)
+    if done.finish == "error":
+        raise GatewayError.from_kiro(done.error or "Kiro turn failed")
+    return done
+
+
+def in_stream_failure(
+    backend: KiroBackend, opts: TurnOptions, error: GatewayError | str
+) -> GatewayError:
+    """Record a failure reported inside a stream (no exception handler sees those)."""
+    if isinstance(error, str):
+        error = GatewayError.from_kiro(error)
+    LOG.error("Turn %s failed mid-stream: %s", opts.request_id, error.message)
+    backend.record_failure(error, where="stream", model=opts.model or "")
+    return error
+
+
+_UNWINDING: set[asyncio.Task[Any]] = set()
 
 
 async def with_keepalive(
@@ -61,40 +130,41 @@ async def with_keepalive(
     Kiro emits nothing while one of its tools runs, and some clients (Claude Code) abort a
     stream that is silent for too long.
     """
-    import asyncio
-    from contextlib import aclosing
-
-    async with aclosing(source) as events:
-        iterator = events.__aiter__()
-        pending: asyncio.Task[str] | None = None
-        try:
-            while True:
-                if pending is None:
-                    pending = asyncio.ensure_future(iterator.__anext__())
-                done, _ = await asyncio.wait({pending}, timeout=interval)
-                if not done:
-                    yield ping
-                    continue
-                task, pending = pending, None
-                try:
-                    item = task.result()
-                except StopAsyncIteration:
-                    return
-                yield item
-        finally:
-            if pending is not None and not pending.done():
-                pending.cancel()
-                # Let the cancelled __anext__ finish unwinding before aclosing() closes the
-                # generator, otherwise "aclose(): asynchronous generator is already running".
-                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
-                    await pending
+    iterator = source.__aiter__()
+    pending: asyncio.Task[str] | None = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(iterator.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=interval)
+            if not done:
+                yield ping
+                continue
+            task, pending = pending, None
+            try:
+                item = task.result()
+            except StopAsyncIteration:
+                return
+            yield item
+    finally:
+        if pending is not None and not pending.done():
+            # Cancelling __anext__ also finishes the generator. Not awaited: this runs in a
+            # response being cancelled, where every await raises again (see relay.py).
+            pending.cancel()
+            _UNWINDING.add(pending)
+            pending.add_done_callback(_finish_unwinding)
+        else:
+            await source.aclose()  # type: ignore[attr-defined]
 
 
-def stream_error_body(message: str) -> JSON:
-    from kiro_acp.gateway.backend import classify_kiro_error
+def _finish_unwinding(task: asyncio.Task[Any]) -> None:
+    _UNWINDING.discard(task)
+    if not task.cancelled():
+        task.exception()  # retrieved, so asyncio does not report it
 
-    _status, error_type, code, _retry = classify_kiro_error(message)
-    return {"error": {"message": message, "type": error_type, "code": code}}
+
+def stream_error_body(error: GatewayError) -> JSON:
+    return {"error": {"message": error.message, "type": error.error_type, "code": error.code}}
 
 
 def image_from_data_url(url: str, *, default_mime: str = "image/png") -> ImagePart:

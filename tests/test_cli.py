@@ -251,3 +251,28 @@ def test_gateway_init_env(tmp_path, monkeypatch, capsys) -> None:
 
     assert gateway_main(["--init-env", "-"]) == 0
     assert "KIRO_GATEWAY_PORT=8000" in capsys.readouterr().out
+
+
+async def test_chat_interrupt_cancels_the_turn_not_the_chat(tmp_path) -> None:
+    import asyncio
+    import signal
+
+    from kiro_acp.cli.main import _interruptible
+
+    class FakeSession:
+        cancelled = asyncio.Event()
+
+        async def cancel(self) -> None:
+            self.cancelled.set()
+
+    session = FakeSession()
+
+    async def turn():
+        await session.cancelled.wait()
+
+    before = signal.getsignal(signal.SIGINT)
+    asyncio.get_running_loop().call_later(0.05, signal.raise_signal, signal.SIGINT)
+    async with asyncio.timeout(5):
+        await _interruptible(session, turn())
+    assert session.cancelled.is_set()
+    assert signal.getsignal(signal.SIGINT) is before

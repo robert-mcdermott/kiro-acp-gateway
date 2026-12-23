@@ -8,6 +8,7 @@
 │  protocols/openai_chat  protocols/openai_responses                   │
 │  protocols/openai_completions  protocols/anthropic  protocols/models │
 │            │ Conversation (protocol-neutral)                         │
+│  relay.TurnStream ── runs the turn apart from the HTTP response      │
 │            ▼                                                         │
 │  backend.KiroBackend ── session pool, prefix affinity, model         │
 │            │             resolution, tool emulation, output events   │
@@ -39,7 +40,9 @@ from stdout and routes each message:
   merged into per-session `ToolCall` state so permission requests can be enriched.
 
 Process exit fails all pending requests with `ACPProcessError` (including the stderr tail)
-and pushes an `_client/agent_exited` notification so running turns end cleanly.
+and pushes an `_client/agent_exited` notification so running turns end cleanly. Whatever is
+left of its process group is then terminated. Writes to the agent and every step of closing it
+have time limits, so an agent that stops reading cannot block the gateway.
 
 `Session` holds a persistent subscription from creation, so notifications sent between
 turns (the v3 engine's late `config_option_update`) are not lost. `Session.prompt()`
@@ -83,11 +86,32 @@ lacks becomes the nearest one it offers (`nearest_effort`). See `KIRO_ACP_NOTES.
    canonical, id-free form so a client echoing our reply hashes identically.
 6. The adapter encodes output events as JSON or SSE in its protocol's shape.
 
-If the HTTP client disconnects mid-stream, the generator is closed, `session/cancel` is
-sent, and the session is discarded (its state would be ambiguous).
+### Ending a turn
+
+A turn runs in a task of its own (`relay.TurnStream`); the HTTP response only reads its
+events from a queue. Starlette cancels a disconnected response through an anyio scope that
+raises again at every `await`, so cleanup inside the response is cut off at its first step
+and leaks the `kiro-cli` process. Closing the stream cancels the turn's task once instead.
+The rules that keep this sound:
+
+- `_release` is synchronous and idempotent, and `_attempts` calls it in a `finally`, so a
+  session always leaves `_active` whatever happened. Closing the process (`_dispose`) is a
+  tracked background task; neither the turn slot nor the response waits for it.
+- A non-streaming request polls for a disconnect and stops its turn too.
+- A streaming response waits up to `stream_start_grace` seconds for the first event before
+  sending headers, so early failures have a real status that SDKs retry.
+
+A turn that fails before producing anything runs once more on a new session when the failure
+could be the session's fault (`worth_retrying`): the request carries the whole conversation,
+so replaying it is safe. A turn in which one of Kiro's own tools ran is never repeated.
 
 Concurrency is bounded by a semaphore (`max_concurrency`); the pool is bounded by
-`max_sessions` with LRU eviction and an idle reaper.
+`max_sessions` and an idle reaper. Eviction takes the least recently used finished
+conversation first; one waiting for tool results goes last because losing it costs a full
+replay, and it may idle for `tool_wait_ttl` rather than `session_idle_ttl`.
+
+The model catalogue is served from memory once loaded. When `models_cache_ttl` has passed
+it is refreshed in the background, and a failed refresh keeps the old one.
 
 ## Native tool bridging (default)
 
@@ -97,10 +121,16 @@ gateway). `toolbridge/broker.py` is the gateway-side Unix-socket server the brid
 connects to. A `tools/call` from Kiro becomes a `BridgeCall` on the turn's event queue;
 `backend._run_mcp` batches calls for `mcp_batch_window` seconds, returns them to the HTTP
 client, and leaves the Kiro turn open (`mcp_turn.PendingTurn` keeps pumping ACP events into
-a queue). The pooled session is stored under the fingerprint the client will present next.
+a queue). The next request finds the open turn by its tool call ids, which are unique, so
+identical parallel conversations and clients that edit earlier history both continue it.
+Calls that come back without a result are answered with an error, because Kiro waits for
+every parallel call.
+
 When the follow-up request arrives with tool results, they are delivered to the blocked MCP
 calls (client ids map back to bridge ids), and the continuation streams from the same
-queue. Abandoned turns are cancelled by the idle reaper or on shutdown. Kiro's
+queue. If they cannot be delivered (the process died), the whole conversation is replayed on
+a new session. Silence longer than `stall_timeout` while Kiro is generating fails the turn.
+Abandoned turns are cancelled by the idle reaper after `tool_wait_ttl` or on shutdown. Kiro's
 permission prompts for `@harness/*` tools are auto-allowed because the harness executes
 them.
 
@@ -135,5 +165,7 @@ passed through as text. Prompting alone is not enough, for two reasons found in 
 `FAKE_ACP_ENGINE`) that exercises every code path deterministically: streaming text,
 thoughts, tool calls with permission requests, client fs/terminal calls, cancellation,
 errors, crashes, session load/list. The gateway tests run the whole HTTP stack over it
-with `httpx.ASGITransport`. Integration tests against the real `kiro-cli` are opt-in
+with `httpx.ASGITransport`. `tests/test_reliability.py` runs a real uvicorn server instead,
+because client disconnects, abandoned requests and the cancellation described under *Ending a
+turn* do not behave the same way in-process. Integration tests against the real `kiro-cli` are opt-in
 (`KIRO_INTEGRATION=1`).

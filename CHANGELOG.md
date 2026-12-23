@@ -4,6 +4,51 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Reliability under heavy use by coding harnesses. Each fix has a regression test that runs
+against a real HTTP server (`tests/test_reliability.py`).
+
+### Fixed
+
+- A client that disconnected (Esc in Claude Code, a timeout, a retry) left its `kiro-cli`
+  process running for as long as the gateway did, during a cold start or while streaming.
+- A client that gave up on a non-streaming request kept its turn slot until Kiro finished,
+  so a few of them blocked every other request.
+- Harness mode: when a client returned results for only some parallel tool calls (one was
+  rejected or interrupted), Kiro waited for the rest and the turn hung for 15 minutes.
+- Harness mode had no stall detection; `KIRO_GATEWAY_STALL_TIMEOUT` now applies.
+- Every `KIRO_GATEWAY_MODELS_CACHE_TTL` seconds one request waited for a new model catalogue,
+  and failed if Kiro could not supply it. It is now refreshed in the background.
+- Identical parallel conversations waiting for tools closed each other's sessions.
+- A client that edited earlier messages during a tool call lost its open Kiro turn.
+- A failure before any output in a stream was sent as `200` with an error event, which SDKs
+  do not retry. It now has its real status and `Retry-After`.
+- Anthropic streams reported every Kiro failure as `api_error`; overload and rate limits now
+  have their own types. Unexpected exceptions no longer cut a stream off without an error.
+- Harness mode reports the stop sequence that ended a reply, and a session is no longer
+  reused after a stop sequence or token limit cut its reply short.
+- An agent that stopped reading its input could block the gateway; writes and shutdown are
+  bounded. Processes left behind when `kiro-cli` crashes are terminated.
+- `kiro-acp chat`: Ctrl-C cancels the current turn instead of ending the chat.
+- The dashboard works when the gateway has no API key.
+
+### Added
+
+- A turn that fails before producing anything is run once more on a new Kiro session when the
+  old one was at fault (process died, login expired) or the failure was transient.
+- Dashboard: recent failures with their text, requests waiting for a slot, recovered turns.
+  Metrics: `kiro_gateway_turn_retries_total`, `kiro_gateway_waiting_turns`; errors sent inside
+  a stream are now counted.
+- `KIRO_GATEWAY_TOOL_WAIT_TTL` and `KIRO_GATEWAY_STREAM_START_GRACE`.
+
+### Changed
+
+- `KIRO_GATEWAY_MAX_CONCURRENCY` defaults to 8 (was 4) and `KIRO_GATEWAY_QUEUE_TIMEOUT` to
+  300 seconds (was 60).
+- When the session pool is full, finished conversations are closed before ones waiting for
+  tool results.
+
 ## [0.2.0] - 2026-12-03
 
 First release since 0.1.2. Version 0.1.3 was set in the source for the compatibility pass
