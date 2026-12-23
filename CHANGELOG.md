@@ -4,10 +4,13 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-22
 
-Reliability under heavy use by coding harnesses. Each fix has a regression test that runs
-against a real HTTP server (`tests/test_reliability.py`).
+Reliability under heavy use by coding harnesses. The main fixes have regression tests that
+run against a real HTTP server (`tests/test_reliability.py`). Checked with kiro-cli 3.14.0,
+Claude Code 2.1.357 and Codex 0.180.
+
+If your env file sets `KIRO_GATEWAY_MAX_CONCURRENCY=4` (the old default), raise or remove it.
 
 ### Fixed
 
@@ -203,6 +206,7 @@ OpenCode, Collomia, the OpenAI and Anthropic Python SDKs, curl, and plain `reque
   themes, an audit ledger with secret redaction, health endpoint, Docker/Podman image,
   launchd and systemd installers, GitHub Actions CI, and ready-to-use client examples.
 
+[0.3.0]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.1.0...v0.1.1
