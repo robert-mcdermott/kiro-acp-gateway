@@ -28,8 +28,10 @@ from kiro_acp.gateway.conversation import (
 from kiro_acp.gateway.protocols.common import (
     custom_input,
     custom_tool,
+    finished_turn,
     header_options,
     image_from_data_url,
+    in_stream_failure,
     int_or_none,
     json_dumps,
     new_id,
@@ -37,10 +39,12 @@ from kiro_acp.gateway.protocols.common import (
     read_json,
     sse,
     sse_response,
+    start_stream,
     stop_list,
     stream_error_body,
     text_of_content,
 )
+from kiro_acp.gateway.relay import TurnStream
 from kiro_acp.gateway.turn import OutputDone, OutputText, OutputThought, OutputToolCall
 
 LOG = logging.getLogger("kiro_acp.gateway.openai_chat")
@@ -308,8 +312,11 @@ def make_router(backend_dep, auth_dep) -> APIRouter:
         expose_thoughts = backend.settings.expose_thoughts
 
         if body.get("stream"):
+            turn = await start_stream(backend, conversation, opts)
             return sse_response(
+                turn,
                 stream_chat(
+                    turn,
                     backend,
                     conversation,
                     opts,
@@ -322,25 +329,8 @@ def make_router(backend_dep, auth_dep) -> APIRouter:
                 keepalive=backend.settings.sse_keepalive,
             )
 
-        text = ""
-        thoughts = ""
-        calls: list[ToolCallPart] = []
         custom = {t.name for t in conversation.tools if t.kind == "custom"}
-        done: OutputDone | None = None
-        async with aclosing(backend.run(conversation, opts)) as events:
-            async for event in events:
-                match event:
-                    case OutputText(text=chunk):
-                        text += chunk
-                    case OutputThought(text=chunk):
-                        thoughts += chunk
-                    case OutputToolCall(call=call):
-                        calls.append(call)
-                    case OutputDone():
-                        done = event
-        assert done is not None
-        if done.finish == "error":
-            raise GatewayError.from_kiro(done.error or "Kiro turn failed")
+        done = await finished_turn(request, backend, conversation, opts)
         text, thoughts, calls = done.text, done.thoughts, done.tool_calls
         message: JSON = {
             "role": "assistant",
@@ -373,6 +363,7 @@ def make_router(backend_dep, auth_dep) -> APIRouter:
 
 
 async def stream_chat(
+    turn: TurnStream,
     backend: KiroBackend,
     conversation: Conversation,
     opts: TurnOptions,
@@ -399,7 +390,7 @@ async def stream_chat(
     yield chunk({"role": "assistant", "content": ""})
     call_index = 0
     try:
-        async with aclosing(backend.run(conversation, opts)) as events:
+        async with aclosing(turn) as events:
             async for event in events:
                 match event:
                     case OutputText(text=text):
@@ -413,7 +404,11 @@ async def stream_chat(
                         call_index += 1
                     case OutputDone(finish=finish, error=error, usage=usage, kiro=kiro):
                         if finish == "error":
-                            yield sse(stream_error_body(error or "Kiro turn failed"))
+                            yield sse(
+                                stream_error_body(
+                                    in_stream_failure(backend, opts, error or "Kiro turn failed")
+                                )
+                            )
                         else:
                             final: JSON = {}
                             yield chunk(final, finish_reason(finish))
@@ -429,10 +424,5 @@ async def stream_chat(
                             }
                             yield sse(payload)
     except GatewayError as error:
-        yield sse(
-            {"error": {"message": error.message, "type": error.error_type, "code": error.code}}
-        )
-    except Exception as error:  # pragma: no cover - defensive
-        LOG.exception("streaming chat failed")
-        yield sse({"error": {"message": str(error), "type": "api_error", "code": "internal_error"}})
+        yield sse(stream_error_body(in_stream_failure(backend, opts, error)))
     yield "data: [DONE]\n\n"

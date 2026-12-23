@@ -90,6 +90,9 @@
   .btn.primary:hover { filter: brightness(1.05); }
   #error { color: var(--bad); font-size: 13px; margin-top: 10px; min-height: 1em; }
 
+  .msg { white-space: pre-wrap; word-break: break-word; }
+  .path { word-break: break-all; }
+  #sessions, #failures, #audit { overflow-x: auto; }
   .rowlink { cursor: pointer; }
   #drawerBack { position: fixed; inset: 0; background: rgba(15, 23, 42, .35); display: none; z-index: 20; }
   #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(760px, 100%); background: var(--panel); border-left: 1px solid var(--line); box-shadow: -8px 0 24px rgba(0,0,0,.15); display: none; z-index: 21; flex-direction: column; }
@@ -135,6 +138,7 @@
     <div class="settings" id="settingsLine"></div>
   </section>
   <section class="panel wide"><div class="panel-head"><h2>Live sessions</h2><span class="hint" id="sessionsHint"></span></div><div id="sessions"></div></section>
+  <section class="panel wide"><div class="panel-head"><h2>Recent failures</h2><span class="hint">errors clients received, newest first, including those sent inside a stream</span></div><div id="failures"></div></section>
   <section class="panel"><div class="panel-head"><h2>Turns</h2><span class="hint">by mode, model and finish reason</span></div><div id="turns"></div></section>
   <section class="panel"><div class="panel-head"><h2>Latency</h2><span class="hint">turn duration, seconds</span></div><div id="latency"></div></section>
   <section class="panel"><div class="panel-head"><h2>Credits by model</h2><span class="hint">as metered by Kiro</span></div><div id="credits"></div></section>
@@ -152,7 +156,7 @@
 (function () {
   const $ = (id) => document.getElementById(id);
   const KEY_STORE = "kiro-gateway-key", THEME_STORE = "kiro-gateway-theme";
-  let key = "", paused = false, timer = null;
+  let key = "", paused = false, timer = null, signedOut = false;
   try { key = localStorage.getItem(KEY_STORE) || ""; } catch (e) {}
 
   // ---- theme (light by default, remembered per browser)
@@ -196,9 +200,11 @@
     const gauges = [
       ["Active turns", g.active_turns, g.active_turns ? "accent" : ""],
       ["Free slots", g.queue_slots_free, g.queue_slots_free === 0 ? "warn" : ""],
+      ["Waiting for a slot", g.waiting_turns, g.waiting_turns ? "warn" : ""],
       ["Live sessions", g.live_sessions, ""], ["Models", g.models_cached, ""],
       ["Turns", totalTurns, ""], ["Credits", totalCredits.toFixed(3), ""],
       ["Errors", totalErrors, totalErrors ? "bad" : ""], ["Session reuse", reusePct, ""],
+      ["Recovered turns", m.retries.reduce((a, r) => a + r.value, 0), ""],
     ];
     $("gauges").innerHTML = gauges.map(([l, v, c]) => `<div class="gauge ${c}"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join("");
     $("settingsLine").innerHTML = [
@@ -215,10 +221,14 @@
         x.busy ? '<span class="pill busy">Running</span>' : (x.pending_tools ? '<span class="pill">Awaiting tools</span>' : '<span class="pill">Idle</span>'),
         `<span class="pill ${x.mode === "harness" ? "harness" : ""}">${esc(x.mode)}</span>`,
         `<span class="mono" title="${esc(x.session_id)}">${esc(shortId(x.session_id))}</span>`, esc(x.engine), esc(x.model), esc(x.agent),
-        x.mode === "harness" ? '<span class="muted">scratch (client project)</span>' : `<span class="mono">${esc(x.workspace)}</span>`,
+        x.mode === "harness" ? '<span class="muted">scratch (client project)</span>' : `<span class="mono path">${esc(x.workspace)}</span>`,
         x.mode === "harness" ? `<span class="muted">${esc(x.permissions)}</span>` : esc(x.permissions),
         fmtDur(x.idle_seconds), fmtDur(x.age_seconds)]),
       [8, 9]);
+
+    $("failures").innerHTML = table(["Time", "Code", "Status", "Where", "Model", "Message"],
+      d.failures.map(f => [fmtTime(f.time), `<span class="pill error">${esc(f.code)}</span>`, f.status,
+        `<span class="mono">${esc(f.where)}</span>`, esc(f.model), `<span class="msg">${esc(f.message)}</span>`]), [2]);
 
     $("turns").innerHTML = table(["Mode", "Engine", "Model", "Finish", "Count"],
       m.turns.map(r => [esc(r.mode), esc(r.engine), esc(r.model), `<span class="pill ${esc(r.finish)}">${esc(r.finish)}</span>`, r.value]), [4]);
@@ -280,10 +290,11 @@
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
 
   async function refresh() {
-    if (!key) { showLogin(""); return; }
+    if (signedOut) { showLogin(""); return; }
     try {
-      const r = await fetch("/v1/kiro/stats", { headers: { Authorization: "Bearer " + key }, cache: "no-store" });
-      if (r.status === 401) { showLogin("That key was rejected."); return; }
+      // Without a stored key, ask anyway: a gateway with no key configured needs none.
+      const r = await fetch("/v1/kiro/stats", { headers: key ? { Authorization: "Bearer " + key } : {}, cache: "no-store" });
+      if (r.status === 401) { showLogin(key ? "That key was rejected." : ""); return; }
       if (!r.ok) throw new Error(r.status + " " + r.statusText);
       render(await r.json());
       $("login").style.display = "none"; $("main").hidden = false;
@@ -292,10 +303,12 @@
     }
   }
   function showLogin(msg) { $("login").style.display = "block"; $("main").hidden = true; $("error").textContent = msg; $("dot").className = "dot"; $("statusText").textContent = "Not connected"; }
-  function schedule() { clearInterval(timer); if (!paused) timer = setInterval(refresh, 4000); }
+  // While signed out there is nothing to poll, and each try would log a 401 on the gateway.
+  function poll() { if ($("login").style.display !== "block") refresh(); }
+  function schedule() { clearInterval(timer); if (!paused) timer = setInterval(poll, 4000); }
 
-  $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); key = $("key").value.trim(); try { localStorage.setItem(KEY_STORE, key); } catch (x) {} refresh(); });
-  $("logout").addEventListener("click", () => { key = ""; try { localStorage.removeItem(KEY_STORE); } catch (x) {} showLogin(""); });
+  $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); signedOut = false; key = $("key").value.trim(); try { localStorage.setItem(KEY_STORE, key); } catch (x) {} refresh(); });
+  $("logout").addEventListener("click", () => { signedOut = true; key = ""; try { localStorage.removeItem(KEY_STORE); } catch (x) {} showLogin(""); });
   $("pause").addEventListener("click", () => { paused = !paused; $("pause").textContent = paused ? "Resume" : "Pause"; schedule(); });
   refresh(); schedule();
 })();

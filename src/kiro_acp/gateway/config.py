@@ -156,6 +156,11 @@ class Settings(BaseSettings):
         default=15.0,
         description="Seconds of silence before an SSE keepalive (Anthropic ping / OpenAI comment) is sent; 0 disables",
     )
+    stream_start_grace: float = Field(
+        default=10.0,
+        description="Seconds a streaming response waits for the first output before its headers are sent, so "
+        "an early failure is a real 429/503 that clients retry; 0 sends headers at once",
+    )
     warmup: bool = Field(
         default=True, description="Load the model catalogue in the background at startup"
     )
@@ -165,10 +170,15 @@ class Settings(BaseSettings):
     )
 
     # --- execution -----------------------------------------------------------
-    max_concurrency: int = Field(default=4, ge=1, description="Max simultaneous Kiro turns")
+    max_concurrency: int = Field(
+        default=8,
+        ge=1,
+        description="Max simultaneous Kiro turns. A harness uses one per agent or subagent that is "
+        "generating; one waiting for its tools uses none",
+    )
     timeout: float = Field(default=900.0, description="Max seconds for one turn")
     queue_timeout: float = Field(
-        default=60.0,
+        default=300.0,
         description="Seconds a request waits for a free turn slot before 503 (0 = wait forever)",
     )
     rate_limit_rpm: int = Field(
@@ -178,8 +188,9 @@ class Settings(BaseSettings):
     )
     stall_timeout: float = Field(
         default=600.0,
-        description="Seconds without any event from Kiro before an agent-mode turn is considered stalled "
-        "(cancelled and, if recoveries remain, nudged to continue); 0 disables",
+        description="Seconds without any event from Kiro before a turn is considered stalled: an agent-mode "
+        "turn is cancelled and, if recoveries remain, nudged to continue; a harness turn fails so the "
+        "client can retry. 0 disables",
     )
     stall_recoveries: int = Field(
         default=1,
@@ -204,6 +215,11 @@ class Settings(BaseSettings):
     )
     session_idle_ttl: float = Field(
         default=600.0, description="Seconds an idle affinity session is kept"
+    )
+    tool_wait_ttl: float = Field(
+        default=3600.0,
+        description="Seconds a harness turn is kept while the client runs its tools (a long build, an "
+        "approval prompt nobody has answered yet)",
     )
     max_sessions: int = Field(
         default=8, ge=1, description="Max live Kiro processes kept for affinity"
@@ -405,6 +421,7 @@ ENV_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "session_mode",
             "session_idle_ttl",
+            "tool_wait_ttl",
             "max_sessions",
             "delete_sessions",
             "max_concurrency",
@@ -428,6 +445,7 @@ ENV_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "max_prompt_chars",
             "max_image_bytes",
             "sse_keepalive",
+            "stream_start_grace",
         ),
     ),
     ("Codex", ("codex_catalog", "codex_tool_mode")),

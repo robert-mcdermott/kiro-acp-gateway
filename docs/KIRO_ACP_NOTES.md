@@ -1,9 +1,20 @@
-# Kiro CLI ACP behaviour (observed with kiro-cli 2.22.0 and 3.8.1)
+# Kiro CLI ACP behaviour (observed with kiro-cli 2.22.0, 3.8.1 and 3.14.0)
 
 These notes record what `kiro-cli acp` actually sends, which the library relies on. They
 were captured with the probe scripts used while building this project. The body describes
-2.22.0 (September 2026); what changed by 3.8.1 (December 2026) is listed first. `kiro-cli`
+2.22.0 (September 2026); what was seen with 3.14.0 and 3.8.1 (December 2026) is listed first. `kiro-cli`
 updates itself, so the installed version can change between two runs on the same day.
+
+## Observed with kiro-cli 3.14.0
+
+The integration suite passes on both engines, and Claude Code 2.1.357 and Codex 0.180
+sessions work in harness mode. Changes in the protocol were not surveyed.
+
+- **Slow MCP tools (v2).** Kiro sets no time limit of its own on a call to a bridged tool:
+  results sent after 5, 75, 150 and 320 seconds all continued the same turn.
+- **Clients edit history during a tool call.** In three of four parallel Claude Code runs,
+  earlier messages in the request carrying the tool results differed from those in the
+  request before it. An open turn therefore has to be matched by tool call id, not by history.
 
 ## Changes observed with kiro-cli 3.8.1
 

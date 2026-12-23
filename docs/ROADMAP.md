@@ -277,7 +277,7 @@ on a live turn too, so a probe-induced `cancelled` is reclassified as `stale_rec
 on recovery send a short continue-nudge naming the stalled tool instead of re-sending
 the prompt (re-sending re-ran the command that stalled). Applies to agent-mode turns;
 harness turns already return on each tool call.
-*Done (2026-09-17):* Pump-and-watchdog in `KiroBackend._turn_events`: silence > `KIRO_GATEWAY_STALL_TIMEOUT` cancels the turn and sends a continue-nudge naming the stalled tool (up to `KIRO_GATEWAY_STALL_RECOVERIES`), else `504 kiro_stall`. Verified live on Kiro 2.22 v3: a foreground `sleep 40` was cancelled at 8 s and the model continued.
+*Done (2026-09-17):* Pump-and-watchdog in `KiroBackend._turn_events`: silence > `KIRO_GATEWAY_STALL_TIMEOUT` cancels the turn and sends a continue-nudge naming the stalled tool (up to `KIRO_GATEWAY_STALL_RECOVERIES`), else `504 kiro_stall`. *2026-12-22:* harness turns are watched too, without the nudge. Verified live on Kiro 2.22 v3: a foreground `sleep 40` was cancelled at 8 s and the model continued.
 
 ### 35. Process hygiene — DONE — S
 Spawn `kiro-cli` with `start_new_session=True` (POSIX) / `CREATE_NEW_PROCESS_GROUP`
@@ -319,6 +319,22 @@ keys on the tool set, so that one round trip starts a new Kiro session and repla
 transcript; later round trips match again. Options: treat a superset as the same session
 and send `notifications/tools/list_changed` from the bridge, or key the pool on the tools
 the pending turn actually used.
+
+### 43. Survive heavy harness use — DONE — L
+Parallel subagents, interrupted requests and slow tools leaked `kiro-cli` processes and turn
+slots until the gateway stopped answering.
+*Done (2026-12-22):* `relay.TurnStream` runs each turn apart from its HTTP response, release is
+synchronous, a turn that fails before any output is retried once on a new session, open tool
+turns are matched by call id, and early stream failures keep their HTTP status. The dashboard
+lists recent failures. Regression tests in `tests/test_reliability.py` use a real server.
+
+### 44. Gateway log file — S
+The gateway logs only to the terminal unless it runs as a service, so nothing is left to read
+after a failure. Add a setting for a rotating log file with secrets masked.
+
+### 45. Split `backend.py` — M
+One module of about 1,950 lines holds the session pool, turn execution, model resolution and
+error classification. Move each to its own module without changing behaviour.
 
 ### 39. Trusted tool identity in rules and activity — DONE — S
 `tool_call._meta.kiro.toolName` is the real `@server/tool` identity and

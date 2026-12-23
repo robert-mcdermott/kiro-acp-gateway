@@ -41,6 +41,8 @@ NotificationListener = Callable[[str, Any], Awaitable[None] | None]
 
 DEFAULT_REQUEST_TIMEOUT = 60.0
 STDERR_TAIL_LINES = 200
+WRITE_TIMEOUT = 60.0
+"""Seconds an agent may leave its stdin unread before it is considered wedged."""
 
 
 class ACPClient:
@@ -135,6 +137,12 @@ class ACPClient:
         with contextlib.suppress(ProcessLookupError):
             process.send_signal(sig)
 
+    def _kill_group_leftovers(self) -> None:
+        if self.process is None or os.name != "posix":
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(self.process.pid, signal.SIGTERM)
+
     async def initialize(self, *, timeout: float | None = None) -> InitializeResult:
         params: JSON = {
             "protocolVersion": PROTOCOL_VERSION,
@@ -162,8 +170,9 @@ class ACPClient:
             self.recorder.close()
         if process.stdin is not None and not process.stdin.is_closing():
             process.stdin.close()
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
-                await process.stdin.wait_closed()
+            # Bounded: unsent data to an agent that stopped reading would block forever.
+            with contextlib.suppress(OSError, TimeoutError):
+                await asyncio.wait_for(process.stdin.wait_closed(), grace)
         if process.returncode is None:
             try:
                 await asyncio.wait_for(process.wait(), grace)
@@ -174,6 +183,9 @@ class ACPClient:
                 except TimeoutError:
                     self._signal_group(signal.SIGKILL)
                     await process.wait()
+        # kiro-cli is a wrapper: when it exits or crashes on its own, the chat process and
+        # the MCP servers it started can outlive it.
+        self._kill_group_leftovers()
         for task in list(self._inflight):
             if not task.done():
                 task.cancel()
@@ -203,7 +215,12 @@ class ACPClient:
 
     @property
     def is_running(self) -> bool:
-        return self.process is not None and self.process.returncode is None
+        """Whether the agent can still answer (its output stream is open)."""
+        return (
+            self.process is not None
+            and self.process.returncode is None
+            and self._exit_error is None
+        )
 
     @property
     def returncode(self) -> int | None:
@@ -339,8 +356,14 @@ class ACPClient:
                     WIRE.debug("<-- %s", stripped.decode("utf-8", "replace"))
                 if self.recorder is not None:
                     self.recorder.record("in", raw)
-                self._route(jsonrpc.parse(raw))
+                try:
+                    self._route(jsonrpc.parse(raw))
+                except Exception:  # one odd message must not end the whole connection
+                    LOG.exception("Could not process agent message")
         finally:
+            # The pipe closes a moment before the exit status is known.
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(self.process.wait(), 0.5)
             error = self._process_error("agent stdout closed")
             self._exit_error = error
             self._fail_pending(error)
@@ -464,7 +487,11 @@ class ACPClient:
         async with self._write_lock:
             try:
                 process.stdin.write(data)
-                await process.stdin.drain()
+                await asyncio.wait_for(process.stdin.drain(), WRITE_TIMEOUT)
+            except TimeoutError as error:
+                raise self._process_error(
+                    f"failed to write to agent stdin: not read for {WRITE_TIMEOUT:g}s"
+                ) from error
             except (BrokenPipeError, ConnectionResetError, OSError) as error:
                 raise self._process_error(f"failed to write to agent stdin: {error}") from error
 

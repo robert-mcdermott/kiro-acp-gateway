@@ -49,6 +49,8 @@ class BridgeSession:
         if call_id not in self.pending_calls:
             return False
         self.pending_calls.pop(call_id, None)
+        if self.writer is None or self.writer.is_closing():
+            return False  # the bridge process is gone; nobody would receive the result
         message: JSON = {
             "type": protocol.TOOL_RESULT,
             "call_id": call_id,

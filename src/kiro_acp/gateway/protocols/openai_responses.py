@@ -29,8 +29,10 @@ from kiro_acp.gateway.conversation import (
 from kiro_acp.gateway.protocols.common import (
     custom_input,
     custom_tool,
+    finished_turn,
     header_options,
     image_from_data_url,
+    in_stream_failure,
     int_or_none,
     json_dumps,
     new_id,
@@ -38,9 +40,11 @@ from kiro_acp.gateway.protocols.common import (
     read_json,
     sse,
     sse_response,
+    start_stream,
     text_of_content,
 )
 from kiro_acp.gateway.protocols.openai_chat import parse_arguments
+from kiro_acp.gateway.relay import TurnStream
 from kiro_acp.gateway.turn import OutputDone, OutputText, OutputThought, OutputToolCall
 
 LOG = logging.getLogger("kiro_acp.gateway.openai_responses")
@@ -387,29 +391,14 @@ def make_router(backend_dep, auth_dep) -> APIRouter:
         store = body.get("store", True) is not False
 
         if body.get("stream"):
+            turn = await start_stream(backend, conversation, opts)
             return sse_response(
-                stream_response(backend, conversation, opts, response, store),
+                turn,
+                stream_response(turn, backend, conversation, opts, response, store),
                 keepalive=backend.settings.sse_keepalive,
             )
 
-        text = ""
-        thoughts = ""
-        calls: list[ToolCallPart] = []
-        done: OutputDone | None = None
-        async with aclosing(backend.run(conversation, opts)) as events:
-            async for event in events:
-                match event:
-                    case OutputText(text=chunk):
-                        text += chunk
-                    case OutputThought(text=chunk):
-                        thoughts += chunk
-                    case OutputToolCall(call=call):
-                        calls.append(call)
-                    case OutputDone():
-                        done = event
-        assert done is not None
-        if done.finish == "error":
-            raise GatewayError.from_kiro(done.error or "Kiro turn failed")
+        done = await finished_turn(request, backend, conversation, opts)
         text, thoughts, calls = done.text, done.thoughts, done.tool_calls
         finalize(
             response,
@@ -490,7 +479,12 @@ def finalize(
 
 
 async def stream_response(
-    backend: KiroBackend, conversation: Conversation, opts: TurnOptions, response: JSON, store: bool
+    turn: TurnStream,
+    backend: KiroBackend,
+    conversation: Conversation,
+    opts: TurnOptions,
+    response: JSON,
+    store: bool,
 ) -> AsyncIterator[str]:
     """Responses SSE stream.
 
@@ -578,7 +572,7 @@ async def stream_response(
         return out
 
     try:
-        async with aclosing(backend.run(conversation, opts)) as events:
+        async with aclosing(turn) as events:
             async for event in events:
                 match event:
                     case OutputThought(text=chunk):
@@ -703,6 +697,7 @@ async def stream_response(
                         for line in close_message():
                             yield line
                         if finish == "error":
+                            in_stream_failure(backend, opts, error or "Kiro turn failed")
                             response["status"] = "failed"
                             response["error"] = {
                                 "code": "server_error",
@@ -733,6 +728,7 @@ async def stream_response(
                                 response["id"], continued(conversation, text, calls), response
                             )
     except GatewayError as error:
+        in_stream_failure(backend, opts, error)
         response["status"] = "failed"
         response["error"] = {"code": error.code or "server_error", "message": error.message}
         yield emit("response.failed", response=response)

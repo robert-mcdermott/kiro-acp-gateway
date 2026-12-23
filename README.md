@@ -34,7 +34,7 @@ Everything is managed with [uv](https://docs.astral.sh/uv/).
 - Python 3.11 or newer (uv installs one for you if needed)
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - Kiro CLI 2.22 or newer on `PATH`, already logged in (`kiro-cli login`); last verified
-  with 3.8.1
+  with 3.14.0
 
 ## Installation
 
@@ -240,7 +240,8 @@ uv run kiro-acp chat                                                        # in
 ```
 
 Inside `chat`, `/model <id>`, `/effort <level>`, `/mode <id>`, `/session`, and `/quit` are
-handled locally; everything else is sent to Kiro.
+handled locally; everything else is sent to Kiro. Ctrl-C cancels the running turn and keeps the
+chat open; a second Ctrl-C stops waiting for Kiro to acknowledge it.
 
 ### Engines
 
@@ -487,7 +488,7 @@ Function calling from a script works the same as against OpenAI: pass `tools`, r
 returned `tool_calls` yourself, and send the results back as `tool` messages. Note that
 any request with `tools` runs in harness mode (your script executes the tools, Kiro's own
 tools are off), and that the Kiro turn stays open until you send the results or
-`KIRO_GATEWAY_SESSION_IDLE_TTL` elapses.
+`KIRO_GATEWAY_TOOL_WAIT_TTL` elapses.
 
 ### Use it from the Anthropic SDK
 
@@ -576,8 +577,8 @@ answers with an entry for every Kiro model, each a copy of a template entry from
 published catalogue for that version (fetched once and cached), so Codex shows no
 "Model metadata for `<model>` not found" warning and needs no `model_catalog_json`. The
 template is picked by its fields (the plainest model Codex lists), not by name, so a Codex
-release that renames its models needs no gateway change. `codex exec` 0.172 was not seen
-making this request; there, generate the file form below if you want the catalogue. By
+release that renames its models needs no gateway change. `codex exec` 0.172 and 0.180 were not
+seen making this request; there, generate the file form below if you want the catalogue. By
 default those entries select Codex's direct function tools; `KIRO_GATEWAY_CODEX_TOOL_MODE=code`
 keeps code mode, and `KIRO_GATEWAY_CODEX_CATALOG=false` turns the endpoint off. Offline,
 the gateway falls back to the plain model list and Codex uses its built-in defaults.
@@ -721,8 +722,9 @@ and installs them itself. Nothing has to be done by hand on a new machine:
 ### How requests are translated
 
 **Models.** The model list is read from Kiro at startup and refreshed every
-`KIRO_GATEWAY_MODELS_CACHE_TTL` seconds; nothing in the gateway names a model, so new Kiro
-models appear without an upgrade. Requests may name any Kiro model id
+`KIRO_GATEWAY_MODELS_CACHE_TTL` seconds, in the background; if a refresh fails the previous
+list stays in use. Nothing in the gateway names a model, so new Kiro models appear without an
+upgrade. Requests may name any Kiro model id
 (`uv run kiro-acp models`), and the spellings other tools use for the same model are
 normalized:
 
@@ -779,8 +781,12 @@ It works with Sonnet/Opus-class models but depends on the model following instru
 Anthropic-defined tools (`bash`, `text_editor`) get synthesized schemas in both modes;
 server-side tools such as `web_search` are ignored.
 
-Open turns waiting for tool results are pooled like any session and cancelled when the
-client abandons them (`KIRO_GATEWAY_SESSION_IDLE_TTL`) or the gateway shuts down.
+A turn waiting for tool results uses no turn slot and is kept for
+`KIRO_GATEWAY_TOOL_WAIT_TTL` seconds (an hour). It is recognised by its tool call ids, so a
+client may edit or trim earlier messages meanwhile. If the client returns results for only
+some parallel calls, Kiro is told the others were not run. If the Kiro process is gone by
+the time the results arrive, the gateway replays the conversation, results included, on a
+new session.
 
 **Kiro's own tools (agent mode).** When no client tools are supplied, Kiro acts as a full
 agent inside `KIRO_GATEWAY_WORKSPACE`, subject to `KIRO_GATEWAY_PERMISSIONS` and
@@ -800,6 +806,12 @@ periodic keepalives so clients with stream watchdogs do not disconnect.
 errors become `429` with `Retry-After`, a busy session `409`, model unavailable or
 overloaded `503`, backend timeouts `504`, auth and connection problems `502`. The full
 code table is under *Error format*.
+
+**Retries and abandoned requests.** A turn that fails before producing any output is run once
+more on a new Kiro session when the old session may be at fault (its process died, its login
+expired) or the failure looks temporary. Rate limits, usage limits and rejected requests are
+not retried, nor is a turn in which one of Kiro's own tools already ran. When a client
+disconnects, streaming or not, its turn is cancelled and its slot freed at once.
 
 **Effort.** `reasoning_effort`, `reasoning.effort`, and `output_config.effort` map to
 Kiro's `none|low|medium|high|xhigh|max` (`minimal` becomes `low`). Which levels exist
@@ -901,7 +913,7 @@ its live Kiro session.
 
 All settings are environment variables with the `KIRO_GATEWAY_` prefix (a `.env` file in
 the working directory is also read). `kiro-gateway --init-env` writes a file that lists
-every one with its default. The most important ones:
+every one with its default.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -917,9 +929,11 @@ every one with its default. The most important ones:
 | `KIRO_GATEWAY_EFFORT` | unset | Default effort. |
 | `KIRO_GATEWAY_DEFAULT_MODEL` | Kiro default | Model for unknown or missing names. |
 | `KIRO_GATEWAY_MODEL_FALLBACK` | `true` | Fall back instead of returning 404. |
+| `KIRO_GATEWAY_MODELS_CACHE_TTL` | `600` | Seconds before the model list is refreshed in the background. |
 | `KIRO_GATEWAY_MODEL_ALIASES` | empty | `pattern=model,...` extra aliases. |
 | `KIRO_GATEWAY_PERMISSIONS` | `deny` | Policy for Kiro's tool requests in agent mode. |
 | `KIRO_GATEWAY_PERMISSION_RULES` | empty | Ordered rules: `allow:kind=read,search`, `deny:tool=shell`, or Claude Code style `allow:Bash(git status*)`, `deny:Read(/etc/*)`, `allow:mcp__server__tool`. |
+| `KIRO_GATEWAY_ALLOW_PERMISSION_OVERRIDE` | `false` | Honour the `X-Kiro-Permissions` request header. |
 | `KIRO_GATEWAY_HARNESS_PERMISSIONS` | `deny` | Policy while emulating client tools. |
 | `KIRO_GATEWAY_HARNESS_ENGINE` | `v2` | Kiro engine for harness-mode turns (empty = same as `KIRO_GATEWAY_ENGINE`). |
 | `KIRO_GATEWAY_HARNESS_WORKSPACE` | *(empty)* | Directory Kiro runs in for harness turns. Empty means a fresh empty scratch directory, so Kiro cannot pull the gateway workspace's README, AGENTS.md, or steering files into a harness prompt (the harness's own project is a different directory). Set a path only if you want Kiro to see one project's steering files during harness turns. |
@@ -927,18 +941,20 @@ every one with its default. The most important ones:
 | `KIRO_GATEWAY_PROVISION_HARNESS_AGENT` | `true` | Write the harness agent file into `~/.kiro/agents` when missing. |
 | `KIRO_GATEWAY_SESSION_MODE` | `affinity` | `affinity` or `stateless`. |
 | `KIRO_GATEWAY_SESSION_IDLE_TTL` | `600` | Seconds an idle session is kept. |
+| `KIRO_GATEWAY_TOOL_WAIT_TTL` | `3600` | Seconds a harness turn is kept while the client runs its tools (a long build, an approval prompt nobody has answered). |
 | `KIRO_GATEWAY_MAX_SESSIONS` | `8` | Live Kiro processes kept for reuse. |
 | `KIRO_GATEWAY_DELETE_SESSIONS` | `true` | Delete Kiro's stored copy of gateway sessions when they are closed (v3). |
-| `KIRO_GATEWAY_MAX_CONCURRENCY` | `4` | Simultaneous turns. |
-| `KIRO_GATEWAY_QUEUE_TIMEOUT` | `60` | Seconds to wait for a free turn slot before answering `503` with `Retry-After`; `0` waits forever. |
+| `KIRO_GATEWAY_MAX_CONCURRENCY` | `8` | Simultaneous turns. A harness uses one per agent or subagent that is generating; one waiting for its tools uses none. |
+| `KIRO_GATEWAY_QUEUE_TIMEOUT` | `300` | Seconds to wait for a free turn slot before answering `503` with `Retry-After`; `0` waits forever. |
 | `KIRO_GATEWAY_RATE_LIMIT_RPM` | `0` | Requests per minute per API key (per client address without keys); `0` disables. Exceeding it returns `429`. |
 | `KIRO_GATEWAY_SHUTDOWN_GRACE` | `10` | Seconds to let in-flight turns cancel on shutdown. |
 | `KIRO_GATEWAY_TIMEOUT` | `900` | Seconds per turn before cancellation. |
-| `KIRO_GATEWAY_STALL_TIMEOUT` | `600` | Seconds of silence from Kiro before an agent-mode turn is cancelled and nudged to continue; `0` disables. |
+| `KIRO_GATEWAY_STALL_TIMEOUT` | `600` | Seconds of silence from Kiro before a turn counts as stalled. An agent-mode turn is cancelled and nudged to continue; a harness turn fails with `504 kiro_stall`. `0` disables. |
 | `KIRO_GATEWAY_STALL_RECOVERIES` | `1` | Continue-nudges per request before a stall becomes `504 kiro_stall`. |
 | `KIRO_GATEWAY_AUDIT_RECORDS` | `500` | Audit ledger records per session (`/v1/kiro/sessions/{id}/audit`); `0` disables. |
 | `KIRO_GATEWAY_RECORD_FRAMES` | empty | Directory to write every ACP frame to (JSONL per Kiro process) for debugging and replay. |
 | `KIRO_GATEWAY_SSE_KEEPALIVE` | `15` | Seconds of stream silence before a keepalive (`ping` / SSE comment); `0` disables. |
+| `KIRO_GATEWAY_STREAM_START_GRACE` | `10` | Seconds a streaming response waits for the first output before sending its headers, so an early failure is a real `429`/`503` that clients retry. `0` sends headers at once. |
 | `KIRO_GATEWAY_WARMUP` | `true` | Load the model catalogue in the background at startup. |
 | `KIRO_GATEWAY_ENFORCE_MAX_TOKENS` | `false` | Cut output at the request's `max_tokens` using the token estimator. `stop` sequences are always enforced. |
 | `KIRO_GATEWAY_MODEL_ALIAS_STYLE` | `both` | Also list hyphenated ids (`claude-sonnet-4-6`) and `claude-auto`/`auto`; `native` lists Kiro ids only. |
@@ -979,13 +995,16 @@ every one with its default. The most important ones:
 | Claude Code answers about the *gateway's* directory, or says it has no file tools, before calling any | Kiro auto-loads README/AGENTS.md/steering from its own cwd. Since harness turns now run in an empty scratch directory this needs a gateway older than the `KIRO_GATEWAY_HARNESS_WORKSPACE` setting, or that setting pointing at a project. Restart the gateway. |
 | Kiro loads skills or steering docs while serving a harness | Run `kiro-cli settings chat.disableInheritingDefaultResources true` (or `--workspace` for one project). |
 | A script or curl request describes the *gateway's* directory, not the caller's | Agent mode runs Kiro's tools inside `KIRO_GATEWAY_WORKSPACE` (where the gateway was started); a request carries no notion of the caller's cwd. Set `KIRO_GATEWAY_ALLOWED_WORKSPACES` and send `X-Kiro-Workspace: $PWD` (or `"kiro": {"workspace": ...}` in the body), or start one gateway per project with `--workspace`. |
-| A stream stops after a while | The turn hit `KIRO_GATEWAY_TIMEOUT` (default 900 s) and was cancelled. |
+| A harness stops or gets errors under heavy use | Open `/dashboard`: "Recent failures" lists every error a client received with its text, and "Waiting for a slot" shows whether `KIRO_GATEWAY_MAX_CONCURRENCY` is too low for the number of parallel subagents (each one that is generating needs a slot). |
+| A stream stops after a while | The turn hit `KIRO_GATEWAY_TIMEOUT` (default 900 s) and was cancelled, or Kiro went silent for `KIRO_GATEWAY_STALL_TIMEOUT` (600 s). |
+| 503 "Kiro turn slots are busy" | Every turn slot stayed busy for `KIRO_GATEWAY_QUEUE_TIMEOUT` seconds. Raise `KIRO_GATEWAY_MAX_CONCURRENCY`; an older `.env` may still set it to `4`. |
 
 ### Error format
 
 OpenAI routes return `{"error": {"message", "type", "param", "code"}}`; Anthropic routes
-return `{"type": "error", "error": {"type", "message"}}`. Failures after a stream has
-started are sent as an in-stream `error` event.
+return `{"type": "error", "error": {"type", "message"}}`. A streaming request that fails
+within `KIRO_GATEWAY_STREAM_START_GRACE` seconds, before any output, gets a normal error
+response with its real status; later failures are sent as an in-stream `error` event.
 
 Kiro failures are classified from their message so clients can decide whether to retry
 (`Retry-After` is set on the retryable ones):
@@ -997,7 +1016,7 @@ Kiro failures are classified from their message so clients can decide whether to
 | 409 | `session_busy` | A prompt is already running on the Kiro session (retry shortly). |
 | 429 | `rate_limited`, `usage_limit` | Throttled, or the plan's usage limit is reached (`Retry-After` 30 s / 1 h). |
 | 502 | `kiro_auth`, `kiro_connection`, `kiro_error` | Not signed in or the token expired; connection dropped; anything unclassified. |
-| 503 | `model_unavailable`, `kiro_unavailable` | Capacity for that model, or Kiro/backend overloaded; also `kiro-cli` missing. |
+| 503 | `model_unavailable`, `kiro_unavailable`, `busy` | Capacity for that model, or Kiro/backend overloaded; also `kiro-cli` missing. `busy`: no turn slot came free within `KIRO_GATEWAY_QUEUE_TIMEOUT`. |
 | 504 | `kiro_timeout`, `kiro_stall` | The turn or a backend call timed out; or Kiro went silent, was cancelled, and recovery was exhausted. |
 
 A model refusal or content filter is not an error: the reply completes with
@@ -1045,8 +1064,9 @@ the turn (Kiro acknowledges a cancel on a live turn) and, up to
 continue from where it left off without re-running the command that stalled, naming
 that command. The reply carries `kiro.stalls` and `kiro.stall_recoveries`, and the
 recovery note appears in the reasoning stream. When recoveries are exhausted the request
-fails with `504 kiro_stall`. Harness turns are not affected: they return to the client on
-every tool call.
+fails with `504 kiro_stall`. A harness turn that goes silent for the same time fails with
+`504 kiro_stall` straight away and is not nudged. Time the client spends running its own tools
+does not count.
 
 **Audit ledger.** Every session keeps a bounded record (`KIRO_GATEWAY_AUDIT_RECORDS`,
 500 per session, `0` disables) of turns, permission decisions, Kiro's tool calls and
@@ -1066,12 +1086,13 @@ treat them as sensitive.
 
 **Dashboard.** `http://127.0.0.1:8000/dashboard` is a single self-contained page (no
 external assets, works offline) showing what the gateway is doing right now: health,
-active turns and free slots, live sessions with model, agent, workspace and idle time,
-turns by mode/model/finish reason, latency histograms, credits per model, errors, and the
+active turns, free slots and requests waiting for one, turns recovered by a retry, live sessions with model, agent, workspace and idle time,
+turns by mode/model/finish reason, latency histograms, credits per model, errors, the last 50 failures
+with the message each client received (secrets masked), and the
 recent sessions from the audit ledger; clicking one opens its records in a side panel. It refreshes every few
 seconds; a header button switches between the light (default) and dark themes and the
 choice is remembered per browser. The page itself is public but empty;
-it asks for the gateway key once, keeps it in the browser's local storage, and sends it on
+it asks for the gateway key once (if one is configured), keeps it in the browser's local storage, and sends it on
 every request to `GET /v1/kiro/stats`, the JSON endpoint behind it (usable from scripts
 too). `KIRO_GATEWAY_DASHBOARD=false` removes the page. The numbers live in memory and
 reset when the gateway restarts; for history use Prometheus.
@@ -1079,8 +1100,9 @@ reset when the gateway restarts; for history use Prometheus.
 **Metrics.** `GET /metrics` (same key as `/v1`) serves Prometheus text:
 `kiro_gateway_turns_total{mode,engine,model,finish}`, `kiro_gateway_turn_seconds`
 (histogram), `kiro_gateway_credits_total{model}`, `kiro_gateway_session_reuse_total`,
-`kiro_gateway_errors_total{code,status}`, and gauges for active turns, live sessions, and
-cached models. `GET /health` stays unauthenticated for liveness probes.
+`kiro_gateway_errors_total{code,status}`, `kiro_gateway_turn_retries_total{session}`, and
+gauges for active turns, requests waiting for a slot, live sessions, and
+cached models. Errors sent inside a stream are counted too. `GET /health` stays unauthenticated for liveness probes.
 
 **CI and packaging.** `.github/workflows/ci.yml` runs ruff and the test suite (fake ACP
 agent, no Kiro needed) on Linux and macOS for Python 3.11 to 3.13 and builds wheels with
@@ -1150,7 +1172,8 @@ Project layout:
 src/kiro_acp/
   acp/         ACP client library (client, session, handlers, kiro launcher, types, events)
   cli/         kiro-acp command
-  gateway/     kiro-gateway server (config, backend, conversation model, tool emulation)
+  gateway/     kiro-gateway server (config, backend, relay, conversation model, tool emulation)
+    toolbridge/ MCP server and broker that relay client tools (harness mode)
     protocols/ openai_chat, openai_completions, openai_responses, anthropic, models
 tests/
   fake_agent/  scripted ACP agent used by the test suite

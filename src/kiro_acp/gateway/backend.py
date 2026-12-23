@@ -11,7 +11,7 @@ import re
 import shutil
 import tempfile
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -56,8 +56,9 @@ from kiro_acp.gateway.mcp_servers import (
     signature as mcp_signature,
 )
 from kiro_acp.gateway.mcp_turn import END, BridgeCall, PendingTurn
-from kiro_acp.gateway.metrics import Metrics
+from kiro_acp.gateway.metrics import FailureLog, Metrics
 from kiro_acp.gateway.prompting import assistant_message, render_prompt
+from kiro_acp.gateway.relay import TurnStream
 from kiro_acp.gateway.structured import strip_json_fences, validate_json_reply
 from kiro_acp.gateway.toolbridge.broker import BridgeSession, ToolBridgeBroker
 from kiro_acp.gateway.toolcalls import ToolCallParser
@@ -71,6 +72,22 @@ from kiro_acp.gateway.turn import (
 )
 
 LOG = logging.getLogger("kiro_acp.gateway.backend")
+
+# Failures that a second attempt cannot fix: account, request, or time-budget problems.
+_FINAL_ERRORS = frozenset(
+    {
+        "usage_limit",
+        "rate_limited",
+        "model_not_entitled",
+        "model_unavailable",
+        "invalid_model",
+        "malformed_request",
+        "kiro_stall",
+        "kiro_timeout",
+    }
+)
+# Failures of a brand-new session worth one more try: Kiro's process or backend hiccuped.
+_TRANSIENT_ERRORS = frozenset({"kiro_connection", "kiro_unavailable"})
 
 
 class GatewayError(Exception):
@@ -182,6 +199,7 @@ _ERROR_RULES: list[tuple[re.Pattern[str], int, str, str, int | None]] = [
         re.compile(
             r"econnrefused|econnreset|econnaborted|ehostunreach|socket hang ?up|fetch failed"
             r"|connection reset|connection refused|broken pipe"
+            r"|agent stdout closed|agent exited|agent closed|failed to write to agent"
         ),
         502,
         "api_error",
@@ -244,14 +262,22 @@ class PooledSession:
     busy: bool = False
     created: float = field(default_factory=time.monotonic)
 
+    @property
+    def awaiting_tools(self) -> bool:
+        """A Kiro turn is open, blocked on results only the client can supply."""
+        return self.pending is not None and bool(self.pending.awaiting)
+
     async def close(self, *, delete: bool = False) -> None:
-        if self.pending is not None:
+        """Stop whatever is running and end the process. Every step is bounded."""
+        pending, self.pending = self.pending, None
+        with contextlib.suppress(Exception):
+            if pending is not None:
+                await pending.cancel("session closed")
+            elif self.session.is_busy:
+                await self.session.cancel()
+        if delete and self.agent.client.is_running:
             with contextlib.suppress(Exception):
-                await self.pending.cancel("session closed")
-            self.pending = None
-        if delete:
-            with contextlib.suppress(Exception):
-                await self.agent.close_session(self.session, delete=True)
+                await asyncio.wait_for(self.agent.close_session(self.session, delete=True), 15.0)
         with contextlib.suppress(Exception):
             await self.agent.close()
 
@@ -263,15 +289,18 @@ class KiroBackend:
         self.settings = settings
         self._turn_slots = asyncio.Semaphore(settings.max_concurrency)
         self._pool: dict[str, PooledSession] = {}
-        self._pool_lock = asyncio.Lock()
+        self._tasks: set[asyncio.Task[Any]] = set()  # turns and session teardown
+        self._waiting = 0
         self._models: list[ModelInfo] = []
         self._default_model: str | None = None
         self._models_at = 0.0
         self._models_lock = asyncio.Lock()
+        self._models_refresh: asyncio.Task[Any] | None = None
         self._reaper: asyncio.Task[None] | None = None
         self._warmup: asyncio.Task[None] | None = None
         self._harness_dir: str | None = None
         self.metrics = Metrics()
+        self.failures = FailureLog()
         self.codex_catalog = CodexCatalogCache()
         self.audit = AuditLedger(max_records=settings.audit_records)
         self.mcp_catalogue: dict[str, JSON] = {}
@@ -340,8 +369,7 @@ class KiroBackend:
             while self._active and time.monotonic() < deadline:  # noqa: ASYNC110 - polling a set of turns
                 await asyncio.sleep(0.1)
             for pooled in list(self._active):
-                await pooled.close(delete=self.settings.delete_sessions)
-            self._active.clear()
+                self._release(pooled, None, keep=False)
         if self._warmup is not None and not self._warmup.done():
             self._warmup.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -353,12 +381,15 @@ class KiroBackend:
         if self._harness_dir:
             shutil.rmtree(self._harness_dir, ignore_errors=True)
             self._harness_dir = None
-        async with self._pool_lock:
-            pooled = list(self._pool.values())
-            self._pool.clear()
-        await asyncio.gather(
-            *(p.close(delete=self.settings.delete_sessions) for p in pooled), return_exceptions=True
-        )
+        for pooled in list(self._pool.values()):
+            self._dispose(pooled)
+        self._pool.clear()
+        if self._tasks:
+            _, unfinished = await asyncio.wait(
+                set(self._tasks), timeout=self.settings.shutdown_grace + 10.0
+            )
+            for task in unfinished:
+                task.cancel()
         if self.bridge_broker is not None:
             await self.bridge_broker.stop()
             self.bridge_broker = None
@@ -367,22 +398,41 @@ class KiroBackend:
         while True:
             await asyncio.sleep(min(30.0, max(5.0, self.settings.session_idle_ttl / 4)))
             now = time.monotonic()
-            expired: list[PooledSession] = []
-            async with self._pool_lock:
-                for key, pooled in list(self._pool.items()):
-                    if not pooled.busy and now - pooled.last_used > self.settings.session_idle_ttl:
-                        expired.append(self._pool.pop(key))
-            for pooled in expired:
-                LOG.info("Closing idle Kiro session %s", pooled.session.session_id)
-                await pooled.close(delete=self.settings.delete_sessions)
+            for key, pooled in list(self._pool.items()):
+                # A turn waiting for tool results may be waiting for a person (an approval
+                # prompt) or a long build; dropping it throws away the whole turn.
+                ttl = self.settings.session_idle_ttl
+                if pooled.awaiting_tools:
+                    ttl = max(ttl, self.settings.tool_wait_ttl)
+                if now - pooled.last_used > ttl:
+                    LOG.info("Closing idle Kiro session %s", pooled.session.session_id)
+                    self._dispose(self._pool.pop(key))
 
     # ------------------------------------------------------------------ models
 
-    async def models(self, *, force: bool = False) -> list[ModelInfo]:
+    async def models(self) -> list[ModelInfo]:
+        """The model catalogue. An old one is served as is and refreshed in the background,
+        so a slow or failing refresh never holds up or fails a request."""
+        if self._models:
+            stale = time.monotonic() - self._models_at >= self.settings.models_cache_ttl
+            if stale and (self._models_refresh is None or self._models_refresh.done()):
+                self._models_refresh = self._background(self._refresh_models(), "kiro-models")
+            return self._models
+        return await self._load_models()
+
+    async def _refresh_models(self) -> None:
+        try:
+            await self._load_models(force=True)
+        except Exception as error:  # keep serving the old catalogue
+            LOG.warning("Model catalogue refresh failed, keeping the old one: %s", error)
+            # Try again in a minute rather than on every request.
+            ttl = self.settings.models_cache_ttl
+            self._models_at = time.monotonic() - max(ttl - 60.0, 0.0)
+
+    async def _load_models(self, *, force: bool = False) -> list[ModelInfo]:
         async with self._models_lock:
-            fresh = time.monotonic() - self._models_at < self.settings.models_cache_ttl
-            if self._models and fresh and not force:
-                return self._models
+            if self._models and not force:
+                return self._models  # another request loaded it while we waited
             agent = self._make_agent(permissions="deny")
             try:
                 await agent.start()
@@ -637,18 +687,15 @@ class KiroBackend:
                 autopilot=(permissions == "allow-all") if engine == "v3" else None,
                 meta=meta,
             )
-        except ACPRemoteError as error:
-            await agent.close()
-            if bridge is not None:
-                self.bridge_broker.unregister(bridge)
-            if "Unknown" in str(error):
+        except BaseException as error:
+            # Includes cancellation: a client that leaves during a cold start must not
+            # leave the half-started process behind.
+            self._background(self._abandon(agent, bridge), "kiro-abandon")
+            if isinstance(error, ACPRemoteError) and "Unknown" in str(error):
                 raise GatewayError(str(error), status=400, code="kiro_error") from error
-            raise GatewayError.from_kiro(str(error)) from error
-        except ACPError as error:
-            await agent.close()
-            if bridge is not None:
-                self.bridge_broker.unregister(bridge)
-            raise GatewayError.from_kiro(str(error)) from error
+            if isinstance(error, ACPError):
+                raise GatewayError.from_kiro(str(error)) from error
+            raise
         return PooledSession(
             agent=agent,
             session=session,
@@ -664,12 +711,62 @@ class KiroBackend:
 
     # ---------------------------------------------------------------- session selection
 
+    def _background(self, work: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
+        """Run ``work`` as a task that is kept alive and awaited at shutdown."""
+        task = asyncio.create_task(work, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _abandon(self, agent: KiroAgent, bridge: BridgeSession | None) -> None:
+        with contextlib.suppress(Exception):
+            await agent.close()
+        if bridge is not None and self.bridge_broker is not None:
+            self.bridge_broker.unregister(bridge)
+
+    def _dispose(self, pooled: PooledSession) -> None:
+        """Close a session in the background: teardown can take seconds, and neither the
+        response being sent nor the turn slot should wait for it."""
+
+        async def close() -> None:
+            await pooled.close(delete=self.settings.delete_sessions)
+            if pooled.bridge is not None and self.bridge_broker is not None:
+                self.bridge_broker.unregister(pooled.bridge)
+
+        self._background(close(), "kiro-close")
+
+    def _take_waiting(
+        self, key: str, call_ids: set[str], usable: Callable[[PooledSession], bool]
+    ) -> PooledSession | None:
+        """The session whose open turn is waiting for these tool results, if any.
+
+        Call ids are unique per session, so they identify the turn even when two
+        conversations are identical or the client edited earlier history between requests.
+        """
+        for pool_key, pooled in list(self._pool.items()):
+            if pooled.pending is None or not call_ids & set(pooled.pending.awaiting):
+                continue
+            del self._pool[pool_key]
+            if usable(pooled):
+                if pooled.fingerprint != key:
+                    LOG.info(
+                        "Session %s: history changed during a tool call; continuing its open turn",
+                        pooled.session.session_id,
+                    )
+                return pooled
+            # Its results are here but it cannot take them (the tool list or options
+            # changed), so it would wait for nothing.
+            self._dispose(pooled)
+        return None
+
     async def _acquire(
         self,
         conversation: Conversation,
         opts: TurnOptions,
         permissions: str,
         tools: list[ToolDef] | None = None,
+        *,
+        reuse: bool = True,
     ) -> tuple[PooledSession, int, bool]:
         """Return ``(pooled, start_index, fresh)``. ``tools`` are the ones the model may see
         (after ``tool_choice`` restrictions); the pool keys on that set."""
@@ -680,63 +777,73 @@ class KiroBackend:
             if opts.emulate_tools and self.settings.tool_mode == "mcp"
             else ""
         )
-        """Return ``(pooled, start_index, fresh)``."""
-        if self.settings.session_mode == "affinity":
-            start = conversation.prefix_length_for_affinity()
-            if start > 0:
-                key = conversation.fingerprint(start)
-                wanted = {r.call_id for m in conversation.messages[start:] for r in m.tool_results}
-                async with self._pool_lock:
-                    pooled = self._pool.get(key)
-                    if (
-                        pooled is not None
-                        and not pooled.busy
-                        # A session blocked on tool calls only continues with its own results.
-                        and (pooled.pending is None or bool(wanted & set(pooled.pending.awaiting)))
-                        and pooled.model == opts.model
-                        and pooled.mode == opts.agent
-                        and pooled.permissions == permissions
-                        and pooled.agent.engine == self.engine_for(opts)
-                        and pooled.workspace == self.workspace_for(opts)
-                        and pooled.tools_signature == signature
-                        and pooled.mcp_signature == mcp_signature(opts.mcp_servers)
-                        and (opts.effort is None or pooled.effort == opts.effort)
-                        and pooled.agent.client.is_running
-                    ):
-                        pooled.busy = True
-                        del self._pool[key]
-                        LOG.debug(
-                            "Reusing session %s for prefix %s", pooled.session.session_id, key[:12]
-                        )
-                        return pooled, start, False
+
+        def usable(pooled: PooledSession) -> bool:
+            return (
+                pooled.model == opts.model
+                and pooled.mode == opts.agent
+                and pooled.permissions == permissions
+                and pooled.agent.engine == self.engine_for(opts)
+                and pooled.workspace == self.workspace_for(opts)
+                and pooled.tools_signature == signature
+                and pooled.mcp_signature == mcp_signature(opts.mcp_servers)
+                and (opts.effort is None or pooled.effort == opts.effort)
+                and pooled.agent.client.is_running
+            )
+
+        start = conversation.prefix_length_for_affinity()
+        if reuse and self.settings.session_mode == "affinity" and start > 0:
+            key = conversation.fingerprint(start)
+            wanted = {r.call_id for m in conversation.messages[start:] for r in m.tool_results}
+            pooled = self._take_waiting(key, wanted, usable) if wanted else None
+            if pooled is None:
+                candidate = self._pool.get(key)
+                if candidate is not None and candidate.pending is None and usable(candidate):
+                    pooled = self._pool.pop(key)
+            if pooled is not None:
+                pooled.busy = True
+                self._active.add(pooled)
+                LOG.debug("Reusing session %s for prefix %s", pooled.session.session_id, key[:12])
+                return pooled, start, False
         pooled = await self._spawn(opts, permissions, tools if signature else None)
         pooled.busy = True
+        self._active.add(pooled)
         return pooled, 0, True
 
-    async def _release(self, pooled: PooledSession, fingerprint: str | None, *, keep: bool) -> None:
+    def _release(self, pooled: PooledSession, fingerprint: str | None, *, keep: bool) -> None:
+        """Return a session to the pool or close it. Safe to call twice.
+
+        Deliberately not a coroutine: it runs in ``finally`` blocks, where a second
+        cancellation at an ``await`` would skip the rest and leak the process.
+        """
+        if pooled not in self._active:
+            return
+        self._active.discard(pooled)
         pooled.busy = False
         pooled.last_used = time.monotonic()
-        if not keep or fingerprint is None or self.settings.session_mode != "affinity":
-            await pooled.close(delete=self.settings.delete_sessions)
-            if pooled.bridge is not None and self.bridge_broker is not None:
-                self.bridge_broker.unregister(pooled.bridge)
+        if (
+            not keep
+            or fingerprint is None
+            or self.settings.session_mode != "affinity"
+            or not self.started
+        ):
+            self._dispose(pooled)
             return
         pooled.fingerprint = fingerprint
-        evicted: list[PooledSession] = []
-        async with self._pool_lock:
-            displaced = self._pool.get(fingerprint)
-            if displaced is not None and displaced is not pooled:
-                # Two conversations with the same prefix (a client retry, a fan-out of the
-                # same prompt): keep one, close the other instead of orphaning its process.
-                evicted.append(displaced)
-            self._pool[fingerprint] = pooled
-            while len(self._pool) > self.settings.max_sessions:
-                oldest_key = min(self._pool, key=lambda k: self._pool[k].last_used)
-                if oldest_key == fingerprint and len(self._pool) == 1:
-                    break
-                evicted.append(self._pool.pop(oldest_key))
-        for item in evicted:
-            await item.close(delete=self.settings.delete_sessions)
+        # Conversations with the same prefix (a client retry, a fan-out of one prompt) each
+        # keep a turn that is waiting for tools; otherwise one session per prefix is enough.
+        key = f"{fingerprint}:{id(pooled)}" if pooled.awaiting_tools else fingerprint
+        displaced = self._pool.pop(key, None)
+        if displaced is not None:
+            self._dispose(displaced)
+        self._pool[key] = pooled
+        while len(self._pool) > self.settings.max_sessions:
+            # Finished conversations first: closing a waiting turn costs a full replay.
+            oldest = min(
+                (k for k in self._pool if k != key or len(self._pool) == 1),
+                key=lambda k: (self._pool[k].awaiting_tools, self._pool[k].last_used),
+            )
+            self._dispose(self._pool.pop(oldest))
 
     # ------------------------------------------------------------------ turns
 
@@ -752,6 +859,10 @@ class KiroBackend:
         if opts.emulate_tools:
             return self.settings.harness_permissions
         return self.settings.permissions
+
+    def open_turn(self, conversation: Conversation, opts: TurnOptions) -> TurnStream:
+        """Start a turn in its own task; see :mod:`kiro_acp.gateway.relay`."""
+        return TurnStream(self.run(conversation, opts), self._tasks)
 
     async def run(
         self, conversation: Conversation, opts: TurnOptions
@@ -815,6 +926,7 @@ class KiroBackend:
                 )
             else:
                 opts.agent = self.settings.agent
+        self._waiting += 1
         try:
             await asyncio.wait_for(
                 self._turn_slots.acquire(),
@@ -826,242 +938,297 @@ class KiroBackend:
                 status=503,
                 error_type="overloaded_error",
                 code="busy",
-                retry_after=max(1, int(self.settings.queue_timeout)),
+                retry_after=min(30, max(1, int(self.settings.queue_timeout))),
             ) from error
+        finally:
+            self._waiting -= 1
         try:
-            exposed = conversation.tool_choice.exposed(conversation.tools)
-            pooled, start, fresh = await self._acquire(conversation, opts, permissions, exposed)
-            self._active.add(pooled)
-            if (
-                opts.emulate_tools
-                and self.settings.tool_mode == "mcp"
-                and pooled.bridge is not None
-            ):
-                async with contextlib.aclosing(
-                    self._run_mcp(conversation, opts, pooled, start, fresh)
-                ) as mcp_events:
-                    async for event in mcp_events:
-                        yield event
-                return
-            session = pooled.session
-            LOG.info(
-                "turn %s: %s engine=%s agent=%s model=%s permissions=%s session=%s%s",
-                opts.request_id,
-                "harness" if opts.emulate_tools else "agent",
-                pooled.agent.engine,
-                session.mode_id,
-                session.model_id,
-                permissions,
-                session.session_id,
-                " (reused)" if not fresh else "",
-            )
-            blocks = render_prompt(
-                conversation,
-                start=start,
-                include_system=fresh,
-                emulate_tools=opts.emulate_tools,
-                sanitize=self.settings.sanitize_system,
-                image_capable=image_capable(pooled.agent),
-            )
-            parser = ToolCallParser(enabled=opts.emulate_tools)
-            limiter = StreamLimiter(
-                stop_sequences=[seq for seq in opts.stop_sequences if seq],
-                max_tokens=opts.max_tokens if self.settings.enforce_max_tokens else None,
-            )
-            text_parts: list[str] = []
-            trailing_parts: list[str] = []
-            thought_parts: list[str] = []
-            calls: list[ToolCallPart] = []
-            kiro_meta: JSON = {
-                "session_id": session.session_id,
-                "engine": pooled.agent.engine,
-                "reused_session": not fresh,
-                "agent": session.mode_id,
-                "model": session.model_id,
-                "workspace": pooled.workspace,
-            }
-            if session.effort:
-                kiro_meta["effort"] = session.effort
-            if session.effort_error:
-                kiro_meta["effort_warning"] = session.effort_error
-            if opts.mcp_servers:
-                kiro_meta["mcp_servers"] = [s["name"] for s in opts.mcp_servers]
-            if self.audit.enabled:
-                kiro_meta["audit"] = f"/v1/kiro/sessions/{session.session_id}/audit"
-            finish = "stop"
-            error: str | None = None
-            completed = False
-            fingerprint: str | None = None
-            try:
-                self.audit.record(
-                    session.session_id,
-                    "turn",
-                    request_id=opts.request_id,
-                    mode="harness" if opts.emulate_tools else "agent",
-                    model=session.model_id,
-                    workspace=pooled.workspace,
-                    reused=not fresh,
-                )
-                async with contextlib.aclosing(
-                    self._turn_events(session, blocks, kiro_meta)
-                ) as turn:
-                    async for event in turn:
-                        self._audit_event(session.session_id, event)
-                        match event:
-                            case TextDelta(text=chunk):
-                                if limiter.hit:
-                                    continue
-                                text, new_calls = parser.feed(chunk)
-                                if text and limiter.active:
-                                    text = limiter.feed(text)
-                                if text and calls:
-                                    # Text after a tool call is the model guessing at the
-                                    # result; the harness will supply the real one.
-                                    trailing_parts.append(text)
-                                    text = ""
-                                if text:
-                                    text_parts.append(text)
-                                    yield OutputText(text)
-                                for parsed in new_calls:
-                                    part = parsed.to_part()
-                                    calls.append(part)
-                                    yield OutputToolCall(part)
-                                if limiter.hit:
-                                    LOG.info(
-                                        "Turn %s hit %s limit; cancelling Kiro",
-                                        opts.request_id,
-                                        limiter.hit,
-                                    )
-                                    await session.cancel()
-                            case ThoughtDelta(text=chunk):
-                                if self.settings.expose_thoughts:
-                                    thought_parts.append(chunk)
-                                    yield OutputThought(chunk)
-                            case ToolCallEvent(call=call, phase=phase):
-                                line = None
-                                if phase == "started":
-                                    line = render_started(
-                                        call, detail=self.settings.tool_activity_detail
-                                    )
-                                elif phase == "completed":
-                                    line = render_completed(
-                                        call, detail=self.settings.tool_activity_detail
-                                    )
-                                if line and self.settings.tool_activity == "thought":
-                                    thought_parts.append(line + "\n")
-                                    yield OutputThought(line + "\n")
-                                elif line and self.settings.tool_activity == "text":
-                                    text_parts.append(line + "\n")
-                                    yield OutputText(line + "\n")
-                                if phase in ("started", "completed"):
-                                    kiro_meta.setdefault("tool_calls", []).append(call.to_dict())
-                            case PlanUpdate(entries=entries):
-                                if entries and self.settings.tool_activity == "thought":
-                                    rendered = render_plan(entries) + "\n"
-                                    thought_parts.append(rendered)
-                                    yield OutputThought(rendered)
-                                kiro_meta["plan"] = [e.model_dump() for e in entries]
-                            case MetadataUpdate(data=data):
-                                merge_metadata(kiro_meta, data)
-                            case TurnComplete(stop_reason=stop, error=turn_error):
-                                completed = True
-                                tail, tail_calls = parser.flush()
-                                if limiter.active:
-                                    tail = (limiter.feed(tail) if tail else "") + limiter.flush()
-                                if tail and calls:
-                                    trailing_parts.append(tail)
-                                    tail = ""
-                                if tail:
-                                    text_parts.append(tail)
-                                    yield OutputText(tail)
-                                for parsed in tail_calls:
-                                    part = parsed.to_part()
-                                    calls.append(part)
-                                    yield OutputToolCall(part)
-                                finish, error = map_stop(stop, turn_error, bool(calls))
-                                if detect_refusal(kiro_meta) and finish in ("stop", "tool_calls"):
-                                    finish = "refusal"
-                                if limiter.hit == "stop":
-                                    finish, error = "stop", None
-                                elif limiter.hit == "length":
-                                    finish, error = "length", None
-                text = "".join(text_parts)
-                if calls:
-                    text = text.rstrip()
-                if trailing_parts:
-                    kiro_meta["dropped_text_after_tool_calls"] = "".join(trailing_parts)
-                    LOG.debug(
-                        "Dropped %d chars of text after tool calls",
-                        len(kiro_meta["dropped_text_after_tool_calls"]),
-                    )
-                thoughts = "".join(thought_parts)
-                if (
-                    conversation.json_output is not None
-                    and not calls
-                    and finish in ("stop", "length")
-                ):
-                    text = strip_json_fences(text)
-                    valid, errors = validate_json_reply(text, conversation.json_output.schema)
-                    if (
-                        not valid
-                        and opts.allow_retry
-                        and self.settings.validate_json_output
-                        and error is None
-                    ):
-                        LOG.info(
-                            "Turn %s: JSON output invalid (%s); retrying once",
-                            opts.request_id,
-                            errors[0] if errors else "?",
-                        )
-                        text, valid, errors = await self._retry_json(
-                            session, text, errors, conversation
-                        )
-                    kiro_meta["schema_valid"] = valid
-                    if errors:
-                        kiro_meta["schema_errors"] = errors[:5]
-                usage = self._usage(conversation, text, thoughts, calls)
-                if (
-                    opts.emulate_tools
-                    and not calls
-                    and finish == "stop"
-                    and conversation.tool_choice.must_call
-                ):
-                    raise tool_choice_unsatisfied(conversation)
-                fingerprint = None
-                if completed and error is None and finish in ("stop", "tool_calls"):
-                    fingerprint = conversation.fingerprint_after(assistant_message(text, calls))
-                self._record_turn(opts, pooled, finish, kiro_meta, fresh)
-                yield OutputDone(
-                    finish=finish,
-                    text=text,
-                    thoughts=thoughts,
-                    tool_calls=calls,
-                    usage=usage,
-                    kiro=kiro_meta,
-                    error=error,
-                    session_id=session.session_id,
-                    stop_sequence=limiter.stop_sequence,
-                )
-            finally:
-                if not completed:
-                    LOG.info(
-                        "Turn %s ended early; cancelling Kiro session %s",
-                        opts.request_id,
-                        session.session_id,
-                    )
-                    with contextlib.suppress(Exception):
-                        await session.cancel()
-                    await self._release(pooled, None, keep=False)
-                elif limiter.hit:
-                    # Kiro's history holds the untruncated reply; do not reuse this session.
-                    await self._release(pooled, None, keep=False)
-                else:
-                    await self._release(
-                        pooled, fingerprint if error is None else None, keep=error is None
-                    )
-                self._active.discard(pooled)
+            async with contextlib.aclosing(
+                self._attempts(conversation, opts, permissions)
+            ) as events:
+                async for event in events:
+                    yield event
+        except (GatewayError, asyncio.CancelledError):
+            raise
+        except ACPError as error:
+            raise GatewayError.from_kiro(str(error)) from error
+        except Exception as error:
+            LOG.exception("Turn %s failed", opts.request_id)
+            raise GatewayError(
+                f"Internal error: {error}", status=500, code="internal_error"
+            ) from error
         finally:
             self._turn_slots.release()
+
+    async def _attempts(
+        self, conversation: Conversation, opts: TurnOptions, permissions: str
+    ) -> AsyncIterator[OutputEvent]:
+        """Run the turn, once more on a new session if it failed before doing anything.
+
+        A pooled session can be dead or expired by the time it is used again, and the
+        request carries the whole conversation, so replaying it on a new session is safe
+        as long as nothing was sent to the client and no tool of Kiro's own has run.
+        """
+        exposed = conversation.tool_choice.exposed(conversation.tools)
+        for attempt in (0, 1):
+            fresh = True
+            failure: str | None = None
+            untouched = True
+            try:
+                pooled, start, fresh = await self._acquire(
+                    conversation, opts, permissions, exposed, reuse=attempt == 0
+                )
+                try:
+                    turn = self._run_mcp if self._bridged(opts, pooled) else self._run_agent
+                    async with contextlib.aclosing(
+                        turn(conversation, opts, pooled, start, fresh)
+                    ) as events:
+                        async for event in events:
+                            if isinstance(event, OutputDone):
+                                if (
+                                    event.finish == "error"
+                                    and untouched
+                                    and not event.kiro.get("tool_calls")
+                                    and attempt == 0
+                                    and worth_retrying(event.error or "", fresh)
+                                ):
+                                    failure = event.error or "Kiro turn failed"
+                                    continue
+                            else:
+                                untouched = False
+                            yield event
+                finally:
+                    self._release(pooled, None, keep=False)  # no-op after a normal end
+            except GatewayError as error:
+                if not (untouched and attempt == 0 and fresh and error.code in _TRANSIENT_ERRORS):
+                    raise
+                failure = error.message
+            if failure is None:
+                return
+            LOG.warning(
+                "Turn %s failed on a %s session before any output (%s); retrying on a new one",
+                opts.request_id,
+                "new" if fresh else "reused",
+                failure.splitlines()[0],
+            )
+            self.metrics.record_retry("new" if fresh else "reused")
+            if fresh:
+                await asyncio.sleep(1.0)
+
+    def _bridged(self, opts: TurnOptions, pooled: PooledSession) -> bool:
+        return opts.emulate_tools and self.settings.tool_mode == "mcp" and pooled.bridge is not None
+
+    async def _run_agent(
+        self,
+        conversation: Conversation,
+        opts: TurnOptions,
+        pooled: PooledSession,
+        start: int,
+        fresh: bool,
+    ) -> AsyncIterator[OutputEvent]:
+        """Agent-mode turn, or a harness turn with emulated (tagged-text) tool calls."""
+        session = pooled.session
+        LOG.info(
+            "turn %s: %s engine=%s agent=%s model=%s permissions=%s session=%s%s",
+            opts.request_id,
+            "harness" if opts.emulate_tools else "agent",
+            pooled.agent.engine,
+            session.mode_id,
+            session.model_id,
+            pooled.permissions,
+            session.session_id,
+            " (reused)" if not fresh else "",
+        )
+        blocks = render_prompt(
+            conversation,
+            start=start,
+            include_system=fresh,
+            emulate_tools=opts.emulate_tools,
+            sanitize=self.settings.sanitize_system,
+            image_capable=image_capable(pooled.agent),
+        )
+        parser = ToolCallParser(enabled=opts.emulate_tools)
+        limiter = StreamLimiter(
+            stop_sequences=[seq for seq in opts.stop_sequences if seq],
+            max_tokens=opts.max_tokens if self.settings.enforce_max_tokens else None,
+        )
+        text_parts: list[str] = []
+        trailing_parts: list[str] = []
+        thought_parts: list[str] = []
+        calls: list[ToolCallPart] = []
+        kiro_meta: JSON = {
+            "session_id": session.session_id,
+            "engine": pooled.agent.engine,
+            "reused_session": not fresh,
+            "agent": session.mode_id,
+            "model": session.model_id,
+            "workspace": pooled.workspace,
+        }
+        if session.effort:
+            kiro_meta["effort"] = session.effort
+        if session.effort_error:
+            kiro_meta["effort_warning"] = session.effort_error
+        if opts.mcp_servers:
+            kiro_meta["mcp_servers"] = [s["name"] for s in opts.mcp_servers]
+        if self.audit.enabled:
+            kiro_meta["audit"] = f"/v1/kiro/sessions/{session.session_id}/audit"
+        finish = "stop"
+        error: str | None = None
+        completed = False
+        fingerprint: str | None = None
+        try:
+            self.audit.record(
+                session.session_id,
+                "turn",
+                request_id=opts.request_id,
+                mode="harness" if opts.emulate_tools else "agent",
+                model=session.model_id,
+                workspace=pooled.workspace,
+                reused=not fresh,
+            )
+            async with contextlib.aclosing(self._turn_events(session, blocks, kiro_meta)) as turn:
+                async for event in turn:
+                    self._audit_event(session.session_id, event)
+                    match event:
+                        case TextDelta(text=chunk):
+                            if limiter.hit:
+                                continue
+                            text, new_calls = parser.feed(chunk)
+                            if text and limiter.active:
+                                text = limiter.feed(text)
+                            if text and calls:
+                                # Text after a tool call is the model guessing at the
+                                # result; the harness will supply the real one.
+                                trailing_parts.append(text)
+                                text = ""
+                            if text:
+                                text_parts.append(text)
+                                yield OutputText(text)
+                            for parsed in new_calls:
+                                part = parsed.to_part()
+                                calls.append(part)
+                                yield OutputToolCall(part)
+                            if limiter.hit:
+                                LOG.info(
+                                    "Turn %s hit %s limit; cancelling Kiro",
+                                    opts.request_id,
+                                    limiter.hit,
+                                )
+                                await session.cancel()
+                        case ThoughtDelta(text=chunk):
+                            if self.settings.expose_thoughts:
+                                thought_parts.append(chunk)
+                                yield OutputThought(chunk)
+                        case ToolCallEvent(call=call, phase=phase):
+                            line = None
+                            if phase == "started":
+                                line = render_started(
+                                    call, detail=self.settings.tool_activity_detail
+                                )
+                            elif phase == "completed":
+                                line = render_completed(
+                                    call, detail=self.settings.tool_activity_detail
+                                )
+                            if line and self.settings.tool_activity == "thought":
+                                thought_parts.append(line + "\n")
+                                yield OutputThought(line + "\n")
+                            elif line and self.settings.tool_activity == "text":
+                                text_parts.append(line + "\n")
+                                yield OutputText(line + "\n")
+                            if phase in ("started", "completed"):
+                                kiro_meta.setdefault("tool_calls", []).append(call.to_dict())
+                        case PlanUpdate(entries=entries):
+                            if entries and self.settings.tool_activity == "thought":
+                                rendered = render_plan(entries) + "\n"
+                                thought_parts.append(rendered)
+                                yield OutputThought(rendered)
+                            kiro_meta["plan"] = [e.model_dump() for e in entries]
+                        case MetadataUpdate(data=data):
+                            merge_metadata(kiro_meta, data)
+                        case TurnComplete(stop_reason=stop, error=turn_error):
+                            completed = True
+                            tail, tail_calls = parser.flush()
+                            if limiter.active:
+                                tail = (limiter.feed(tail) if tail else "") + limiter.flush()
+                            if tail and calls:
+                                trailing_parts.append(tail)
+                                tail = ""
+                            if tail:
+                                text_parts.append(tail)
+                                yield OutputText(tail)
+                            for parsed in tail_calls:
+                                part = parsed.to_part()
+                                calls.append(part)
+                                yield OutputToolCall(part)
+                            finish, error = map_stop(stop, turn_error, bool(calls))
+                            if detect_refusal(kiro_meta) and finish in ("stop", "tool_calls"):
+                                finish = "refusal"
+                            if limiter.hit == "stop":
+                                finish, error = "stop", None
+                            elif limiter.hit == "length":
+                                finish, error = "length", None
+            text = "".join(text_parts)
+            if calls:
+                text = text.rstrip()
+            if trailing_parts:
+                kiro_meta["dropped_text_after_tool_calls"] = "".join(trailing_parts)
+                LOG.debug(
+                    "Dropped %d chars of text after tool calls",
+                    len(kiro_meta["dropped_text_after_tool_calls"]),
+                )
+            thoughts = "".join(thought_parts)
+            if conversation.json_output is not None and not calls and finish in ("stop", "length"):
+                text = strip_json_fences(text)
+                valid, errors = validate_json_reply(text, conversation.json_output.schema)
+                if (
+                    not valid
+                    and opts.allow_retry
+                    and self.settings.validate_json_output
+                    and error is None
+                ):
+                    LOG.info(
+                        "Turn %s: JSON output invalid (%s); retrying once",
+                        opts.request_id,
+                        errors[0] if errors else "?",
+                    )
+                    text, valid, errors = await self._retry_json(
+                        session, text, errors, conversation
+                    )
+                kiro_meta["schema_valid"] = valid
+                if errors:
+                    kiro_meta["schema_errors"] = errors[:5]
+            usage = self._usage(conversation, text, thoughts, calls)
+            if (
+                opts.emulate_tools
+                and not calls
+                and finish == "stop"
+                and conversation.tool_choice.must_call
+            ):
+                raise tool_choice_unsatisfied(conversation)
+            fingerprint = None
+            if completed and error is None and finish in ("stop", "tool_calls"):
+                fingerprint = conversation.fingerprint_after(assistant_message(text, calls))
+            self._record_turn(opts, pooled, finish, kiro_meta, fresh)
+            yield OutputDone(
+                finish=finish,
+                text=text,
+                thoughts=thoughts,
+                tool_calls=calls,
+                usage=usage,
+                kiro=kiro_meta,
+                error=error,
+                session_id=session.session_id,
+                stop_sequence=limiter.stop_sequence,
+            )
+        finally:
+            if not completed:
+                LOG.info(
+                    "Turn %s ended early; closing Kiro session %s",
+                    opts.request_id,
+                    session.session_id,
+                )
+            # After a limit Kiro's history holds the untruncated reply: do not reuse it.
+            self._release(pooled, fingerprint, keep=completed and error is None and not limiter.hit)
 
     async def _run_mcp(
         self,
@@ -1150,8 +1317,16 @@ class KiroBackend:
                     LOG.warning(
                         "Turn %s: result for unknown call id %s", opts.request_id, result.call_id
                     )
-            if pending.awaiting and not delivered:
-                # The client sent something else while calls were outstanding: give up on them.
+            if pending.awaiting:
+                # Every result a client has arrives in one request, so calls still open now
+                # (the user rejected or interrupted them) will never be answered. Kiro waits
+                # for all parallel calls: leaving one open would hang the turn.
+                LOG.info(
+                    "Turn %s: %d of %d tool calls got no result",
+                    opts.request_id,
+                    len(pending.awaiting),
+                    len(pending.awaiting) + delivered,
+                )
                 for call_id in list(pending.awaiting):
                     await pending.deliver(
                         call_id, "No result was provided for this tool call.", is_error=True
@@ -1178,23 +1353,27 @@ class KiroBackend:
         keep = False
         fingerprint: str | None = None
         try:
+            limits = [t for t in (self.settings.stall_timeout, self.settings.timeout) if t > 0]
+            silence = min(limits) if limits else None
             batch_deadline: float | None = None
             while True:
                 timeout = None
                 if batch_deadline is not None:
                     timeout = max(batch_deadline - time.monotonic(), 0.0)
-                elif self.settings.timeout > 0:
-                    timeout = self.settings.timeout
+                else:
+                    timeout = silence
                 try:
                     item = await pending.next_event(timeout)
                 except TimeoutError:
                     if batch_deadline is not None:
                         break  # batch window closed
-                    error = f"Kiro produced no output for {self.settings.timeout:g}s"
+                    error = f"Kiro stalled for {silence:g}s without producing output"
                     finish = "error"
-                    await pending.cancel("timeout")
+                    self.audit.record(session.session_id, "stall", seconds=silence, tool=None)
+                    kiro_meta["stalls"] = 1
                     break
                 if item is END:
+                    finish, error = "error", "Kiro ended the turn without a result"
                     completed = True
                     break
                 if isinstance(item, Exception):
@@ -1219,8 +1398,6 @@ class KiroBackend:
                             yield OutputText(chunk)
                         if limiter.hit:
                             # Stop sequence or token limit reached: end the Kiro turn now.
-                            await pending.cancel("output limit reached")
-                            pooled.pending = None
                             finish = "stop" if limiter.hit == "stop" else "length"
                             completed = True
                             break
@@ -1238,6 +1415,7 @@ class KiroBackend:
                     case MetadataUpdate(data=data):
                         merge_metadata(kiro_meta, data)
                     case TurnComplete(stop_reason=stop, error=turn_error):
+                        self._audit_event(session.session_id, item)
                         finish, error = map_stop(stop, turn_error, False)
                         if detect_refusal(kiro_meta) and finish == "stop":
                             finish = "refusal"
@@ -1282,10 +1460,12 @@ class KiroBackend:
                 raise tool_choice_unsatisfied(conversation)
             usage = self._usage(conversation, text, thoughts, calls)
             if completed:
-                pooled.pending = None
-                keep = error is None
+                # After a limit Kiro's history holds the untruncated reply: do not reuse it.
+                keep = error is None and not limiter.hit
+                if keep:
+                    pooled.pending = None
             else:
-                keep = True  # turn still open, waiting for tool results
+                keep = error is None  # turn still open, waiting for tool results
             fingerprint = None
             if keep and finish in ("stop", "tool_calls"):
                 fingerprint = conversation.fingerprint_after(assistant_message(text, calls))
@@ -1299,18 +1479,11 @@ class KiroBackend:
                 kiro=kiro_meta,
                 error=error,
                 session_id=session.session_id,
+                stop_sequence=limiter.stop_sequence,
             )
-            if not keep:
-                pooled.pending = None
         finally:
-            if pooled.pending is not None and not keep:
-                await pooled.pending.cancel("request ended")
-                pooled.pending = None
-            if not completed and not keep:
-                await self._release(pooled, None, keep=False)
-            else:
-                await self._release(pooled, fingerprint if keep else None, keep=keep)
-            self._active.discard(pooled)
+            # Closing the session cancels a turn that is still open.
+            self._release(pooled, fingerprint, keep=keep)
 
     async def _retry_json(
         self, session: Session, text: str, errors: list[str], conversation: Conversation
@@ -1524,9 +1697,18 @@ class KiroBackend:
             reused=not fresh,
         )
 
+    def record_failure(self, error: GatewayError, *, where: str = "", model: str = "") -> None:
+        """Count an error a client was given and keep it for the dashboard."""
+        code = error.code or error.error_type
+        self.metrics.record_error(code, error.status)
+        self.failures.add(
+            code=code, status=error.status, message=error.message, where=where, model=model
+        )
+
     def render_metrics(self) -> str:
         return self.metrics.render(
             active_turns=len(self._active),
+            waiting_turns=self._waiting,
             live_sessions=len(self._pool),
             models_cached=len(self._models),
         )
@@ -1550,7 +1732,7 @@ class KiroBackend:
                     # policy here only governs Kiro's own tools, which the harness agent lacks.
                     "permissions": "client runs tools" if harness else pooled.permissions,
                     "busy": pooled.busy,
-                    "pending_tools": bool(pooled.pending and pooled.pending.awaiting),
+                    "pending_tools": pooled.awaiting_tools,
                     "idle_seconds": round(now - pooled.last_used, 1),
                     "age_seconds": round(now - pooled.created, 1),
                 }
@@ -1571,12 +1753,14 @@ class KiroBackend:
             },
             "gauges": {
                 "active_turns": len(self._active),
+                "waiting_turns": self._waiting,
                 "live_sessions": len(self._pool),
                 "models_cached": len(self._models),
                 "queue_slots_free": self._turn_slots._value,  # noqa: SLF001 - asyncio.Semaphore has no getter
                 "mcp_catalogue": sorted(self.mcp_catalogue),
             },
             "metrics": self.metrics.snapshot(),
+            "failures": self.failures.recent(),
             "sessions": sessions,
             "audit": self.audit.sessions()[-25:],
             "time": time.time(),
@@ -1592,6 +1776,7 @@ class KiroBackend:
             "session_mode": self.settings.session_mode,
             "live_sessions": len(self._pool),
             "active_turns": len(self._active),
+            "waiting_turns": self._waiting,
             "models_cached": len(self._models),
             "version": __version__,
         }
@@ -1614,6 +1799,16 @@ def tools_signature(tools: list[ToolDef] | None) -> str:
         sorted((t.name, t.description, json.dumps(t.parameters, sort_keys=True)) for t in tools)
     )
     return hashlib.sha1(payload.encode()).hexdigest()
+
+
+def worth_retrying(message: str, fresh: bool) -> bool:
+    """Whether a turn that failed before any output deserves another session.
+
+    A reused session gets the benefit of the doubt (its process, login token, or history
+    may have gone bad); a new one is only retried after a transient failure.
+    """
+    code = classify_kiro_error(message)[2]
+    return code in _TRANSIENT_ERRORS if fresh else code not in _FINAL_ERRORS
 
 
 def map_stop(stop: StopReason, error: str | None, has_calls: bool) -> tuple[str, str | None]:
