@@ -1939,6 +1939,19 @@ async def test_frames_are_recorded_and_replayable(
             )
 
 
+@pytest.mark.parametrize("configured", ["claude-sonnet-4.6", None])
+async def test_stats_show_the_default_model_in_use(tmp_path: Path, configured: str | None) -> None:
+    backend = FakeKiroBackend(make_settings(tmp_path, default_model=configured))
+    try:
+        await backend.models()
+        kiro_default = backend._default_model
+        assert kiro_default and kiro_default != "claude-sonnet-4.6"
+        shown = backend.stats()["settings"]["default_model"]
+        assert shown == (configured or kiro_default) == await backend.resolve_model(None)
+    finally:
+        await backend.stop()
+
+
 async def test_stats_and_dashboard(client: httpx.AsyncClient) -> None:
     await client.post(
         "/v1/chat/completions",
