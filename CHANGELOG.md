@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The dashboard and `/v1/kiro/stats` showed Kiro's own default model even when
+  `KIRO_GATEWAY_DEFAULT_MODEL` was set. Requests already used the configured one.
+
 ## [0.3.0] - 2026-12-22
 
 Reliability under heavy use by coding harnesses. The main fixes have regression tests that
