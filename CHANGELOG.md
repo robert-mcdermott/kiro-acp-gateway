@@ -4,7 +4,7 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-31
 
 ### Added
 
@@ -229,6 +229,7 @@ OpenCode, Collomia, the OpenAI and Anthropic Python SDKs, curl, and plain `reque
   themes, an audit ledger with secret redaction, health endpoint, Docker/Podman image,
   launchd and systemd installers, GitHub Actions CI, and ready-to-use client examples.
 
+[0.4.0]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/robert-mcdermott/kiro-acp-gateway/compare/v0.1.2...v0.2.0
