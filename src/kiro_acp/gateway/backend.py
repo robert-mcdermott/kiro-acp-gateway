@@ -1749,7 +1749,7 @@ class KiroBackend:
                 "max_concurrency": self.settings.max_concurrency,
                 "max_sessions": self.settings.max_sessions,
                 "session_idle_ttl": self.settings.session_idle_ttl,
-                "default_model": self._default_model,
+                "default_model": self.settings.default_model or self._default_model,
             },
             "gauges": {
                 "active_turns": len(self._active),
