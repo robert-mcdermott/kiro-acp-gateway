@@ -7,6 +7,7 @@ import time
 from collections import defaultdict, deque
 
 from kiro_acp.gateway.audit import redact_text
+from kiro_acp.gateway.history import DEFAULT_WINDOW, History
 
 _BUCKETS = (0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 900)
 Labels = tuple[tuple[str, str], ...]
@@ -46,6 +47,7 @@ class Metrics:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._history = History()
         self.turns: dict[Labels, int] = defaultdict(int)
         self.credits: dict[Labels, float] = defaultdict(float)
         self.reuse: dict[Labels, int] = defaultdict(int)
@@ -78,14 +80,32 @@ class Metrics:
                     buckets[index] += 1
             self.latency_sum[base] += seconds
             self.latency_count[base] += 1
+            self._history.turn(
+                model=model,
+                seconds=seconds,
+                credits=credits,
+                reused=reused,
+                ok=finish != "error",
+            )
 
     def record_error(self, code: str, status: int) -> None:
         with self._lock:
             self.errors[(("code", code), ("status", str(status)))] += 1
+            self._history.failure()
 
     def record_retry(self, session: str) -> None:
         with self._lock:
             self.retries[(("session", session),)] += 1
+            self._history.retry()
+
+    def record_load(self, active: int, waiting: int) -> None:
+        """Note how many turn slots are in use and how many requests wait for one."""
+        with self._lock:
+            self._history.load(active, waiting)
+
+    def history(self, window: int = DEFAULT_WINDOW) -> dict:
+        with self._lock:
+            return self._history.snapshot(window)
 
     def snapshot(self) -> dict:
         """Structured form of the counters for the dashboard (``/v1/kiro/stats``)."""

@@ -1967,6 +1967,10 @@ async def test_stats_and_dashboard(client: httpx.AsyncClient) -> None:
     assert stats["gauges"]["live_sessions"] == 1 and stats["gauges"]["active_turns"] == 0
     assert stats["metrics"]["turns"][0]["finish"] == "stop"
     assert stats["metrics"]["latency"][0]["count"] == 1
+    assert stats["history"]["window"] == 3600 and stats["history"]["totals"]["completed"] == 1
+    quarter = (await client.get("/v1/kiro/stats?window=900")).json()["history"]
+    assert quarter["window"] == 900 and len(quarter["points"]) == 15
+    assert quarter["points"][-1]["active"] == 1 or quarter["points"][-2]["active"] == 1
     session = stats["sessions"][0]
     assert session["model"] == "claude-opus-4.8" and session["busy"] is False
     assert session["mode"] == "agent" and session["permissions"] == "allow-once"

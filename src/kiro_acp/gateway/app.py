@@ -16,6 +16,7 @@ from kiro_acp import __version__
 from kiro_acp.acp.errors import ACPError
 from kiro_acp.gateway.backend import GatewayError, KiroBackend
 from kiro_acp.gateway.config import Settings
+from kiro_acp.gateway.history import DEFAULT_WINDOW
 from kiro_acp.gateway.protocols import (
     anthropic,
     models,
@@ -184,8 +185,8 @@ def create_app(settings: Settings | None = None, *, backend: KiroBackend | None 
             return HTMLResponse(page)
 
     @app.get("/v1/kiro/stats", dependencies=[Depends(authorize)])
-    async def stats():
-        return backend.stats()
+    async def stats(window: int = DEFAULT_WINDOW):
+        return backend.stats(window)
 
     if settings.metrics:
 

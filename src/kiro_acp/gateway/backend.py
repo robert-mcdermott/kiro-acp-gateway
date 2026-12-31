@@ -44,6 +44,7 @@ from kiro_acp.gateway.codex import CodexCatalogCache
 from kiro_acp.gateway.config import Settings
 from kiro_acp.gateway.conversation import JSON, Conversation, ToolCallPart, ToolDef
 from kiro_acp.gateway.harness_agent import agent_config, ensure_harness_agent
+from kiro_acp.gateway.history import DEFAULT_WINDOW
 from kiro_acp.gateway.inline_agent import custom_agent, harness_custom_agent
 from kiro_acp.gateway.limits import StreamLimiter
 from kiro_acp.gateway.mcp_servers import (
@@ -927,6 +928,8 @@ class KiroBackend:
             else:
                 opts.agent = self.settings.agent
         self._waiting += 1
+        if self._turn_slots.locked():
+            self._record_load()
         try:
             await asyncio.wait_for(
                 self._turn_slots.acquire(),
@@ -942,6 +945,7 @@ class KiroBackend:
             ) from error
         finally:
             self._waiting -= 1
+            self._record_load()
         try:
             async with contextlib.aclosing(
                 self._attempts(conversation, opts, permissions)
@@ -959,6 +963,7 @@ class KiroBackend:
             ) from error
         finally:
             self._turn_slots.release()
+            self._record_load()
 
     async def _attempts(
         self, conversation: Conversation, opts: TurnOptions, permissions: str
@@ -1697,6 +1702,10 @@ class KiroBackend:
             reused=not fresh,
         )
 
+    def _record_load(self) -> None:
+        free = self._turn_slots._value  # noqa: SLF001 - asyncio.Semaphore has no getter
+        self.metrics.record_load(self.settings.max_concurrency - free, self._waiting)
+
     def record_failure(self, error: GatewayError, *, where: str = "", model: str = "") -> None:
         """Count an error a client was given and keep it for the dashboard."""
         code = error.code or error.error_type
@@ -1713,7 +1722,7 @@ class KiroBackend:
             models_cached=len(self._models),
         )
 
-    def stats(self) -> JSON:
+    def stats(self, window: int = DEFAULT_WINDOW) -> JSON:
         """Everything the dashboard shows: counters, gauges, live sessions, recent activity."""
         now = time.monotonic()
         sessions = []
@@ -1760,6 +1769,7 @@ class KiroBackend:
                 "mcp_catalogue": sorted(self.mcp_catalogue),
             },
             "metrics": self.metrics.snapshot(),
+            "history": self.metrics.history(window),
             "failures": self.failures.recent(),
             "sessions": sessions,
             "audit": self.audit.sessions()[-25:],

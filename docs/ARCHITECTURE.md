@@ -110,6 +110,11 @@ Concurrency is bounded by a semaphore (`max_concurrency`); the pool is bounded b
 conversation first; one waiting for tool results goes last because losing it costs a full
 replay, and it may idle for `tool_wait_ttl` rather than `session_idle_ttl`.
 
+`Metrics` keeps two views of the same events: counters since startup, which Prometheus reads,
+and `history.History`, one tally per minute for the last day, which the dashboard's charts read.
+`run` reports the slots in use and the requests waiting whenever either changes, and minutes in
+which nothing changed inherit the last value, so a long turn is visible for as long as it ran.
+
 The model catalogue is served from memory once loaded. When `models_cache_ttl` has passed
 it is refreshed in the background, and a failed refresh keeps the old one.
 
