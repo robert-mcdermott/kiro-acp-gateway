@@ -3,8 +3,7 @@
 Use the [Kiro CLI](https://kiro.dev) coding agent from scripts, custom automations, and
 other coding harnesses.
 
-![kiro-acp-dashboard](docs/kiro-acp-gateway.png)
-
+![The gateway's dashboard, with sample data](docs/kiro-acp-gateway.png)
 
 The project has three layers, all built on the
 [Agent Client Protocol (ACP)](https://agentclientprotocol.com) that `kiro-cli acp` speaks:
@@ -450,7 +449,7 @@ Errors come back with the HTTP status and body described under *Error format*; t
 | `POST /v1/messages` | Anthropic Messages (streaming and non-streaming, tools, images, thinking blocks, `output_config.effort`) |
 | `POST /v1/messages/count_tokens` | Anthropic token counting (estimated) |
 | `GET /v1/models`, `GET /v1/models/{id}` | OpenAI format by default; Anthropic format when `anthropic-version` or `x-api-key` is present |
-| `GET /v1/kiro/stats` | JSON snapshot of metrics, live sessions, and recent audit activity (feeds the dashboard) |
+| `GET /v1/kiro/stats` | JSON snapshot of metrics, activity over time (`?window=900`, `3600`, `21600` or `86400` seconds), live sessions, and recent audit activity (feeds the dashboard) |
 | `GET /dashboard` | Live dashboard page |
 | `GET /v1/kiro/sessions`, `GET /v1/kiro/sessions/{id}/audit` | Audit ledger |
 | `GET /metrics` | Prometheus metrics |
@@ -995,7 +994,7 @@ every one with its default.
 | Claude Code answers about the *gateway's* directory, or says it has no file tools, before calling any | Kiro auto-loads README/AGENTS.md/steering from its own cwd. Since harness turns now run in an empty scratch directory this needs a gateway older than the `KIRO_GATEWAY_HARNESS_WORKSPACE` setting, or that setting pointing at a project. Restart the gateway. |
 | Kiro loads skills or steering docs while serving a harness | Run `kiro-cli settings chat.disableInheritingDefaultResources true` (or `--workspace` for one project). |
 | A script or curl request describes the *gateway's* directory, not the caller's | Agent mode runs Kiro's tools inside `KIRO_GATEWAY_WORKSPACE` (where the gateway was started); a request carries no notion of the caller's cwd. Set `KIRO_GATEWAY_ALLOWED_WORKSPACES` and send `X-Kiro-Workspace: $PWD` (or `"kiro": {"workspace": ...}` in the body), or start one gateway per project with `--workspace`. |
-| A harness stops or gets errors under heavy use | Open `/dashboard`: "Recent failures" lists every error a client received with its text, and "Waiting for a slot" shows whether `KIRO_GATEWAY_MAX_CONCURRENCY` is too low for the number of parallel subagents (each one that is generating needs a slot). |
+| A harness stops or gets errors under heavy use | Open `/dashboard` before restarting: "Failures" lists the errors clients received with their text, and the "Turn slots" chart shows whether `KIRO_GATEWAY_MAX_CONCURRENCY` is too low for the number of parallel subagents (each one that is generating needs a slot). |
 | A stream stops after a while | The turn hit `KIRO_GATEWAY_TIMEOUT` (default 900 s) and was cancelled, or Kiro went silent for `KIRO_GATEWAY_STALL_TIMEOUT` (600 s). |
 | 503 "Kiro turn slots are busy" | Every turn slot stayed busy for `KIRO_GATEWAY_QUEUE_TIMEOUT` seconds. Raise `KIRO_GATEWAY_MAX_CONCURRENCY`; an older `.env` may still set it to `4`. |
 
@@ -1085,17 +1084,25 @@ regression fixtures. Recordings contain prompts, tool arguments, and outputs ver
 treat them as sensitive.
 
 **Dashboard.** `http://127.0.0.1:8000/dashboard` is a single self-contained page (no
-external assets, works offline) showing what the gateway is doing right now: health,
-active turns, free slots and requests waiting for one, turns recovered by a retry, live sessions with model, agent, workspace and idle time,
-turns by mode/model/finish reason, latency histograms, credits per model, errors, the last 50 failures
-with the message each client received (secrets masked), and the
-recent sessions from the audit ledger; clicking one opens its records in a side panel. It refreshes every few
-seconds; a header button switches between the light (default) and dark themes and the
-choice is remembered per browser. The page itself is public but empty;
-it asks for the gateway key once (if one is configured), keeps it in the browser's local storage, and sends it on
-every request to `GET /v1/kiro/stats`, the JSON endpoint behind it (usable from scripts
-too). `KIRO_GATEWAY_DASHBOARD=false` removes the page. The numbers live in memory and
-reset when the gateway restarts; for history use Prometheus.
+external assets, works offline). From top to bottom it shows:
+
+- **Now:** turn slots in use, requests waiting for one, open Kiro sessions, the default model.
+- **Activity** over the last 15 minutes, 1 hour, 6 hours or 24 hours: requests and failures,
+  response time, turn slots against the limit, and credits by model. Point at a chart, or
+  focus it and use the arrow keys, to read exact values; *Table* shows the same numbers as text.
+- **Models:** requests, response time, credits and credits per request for each model.
+- **Failures:** the errors clients received (secrets masked), repeated ones grouped, with a
+  hint where there is a usual fix. The last 50 are kept.
+- **Sessions:** live and recent Kiro sessions; open one to see its turns, tool calls and
+  permission decisions.
+
+The page updates every few seconds while its tab is visible. A header button switches between
+light (the default) and dark; that choice and the time range are remembered per browser. The
+page itself is public but empty: it asks for the gateway key once (if one is configured), keeps
+it in the browser's local storage, and sends it with every request to
+`GET /v1/kiro/stats?window=<seconds>`, the JSON endpoint behind it (usable from scripts too).
+`KIRO_GATEWAY_DASHBOARD=false` removes the page. The numbers live in memory, one record per
+minute for a day, and reset when the gateway restarts; for longer history use Prometheus.
 
 **Metrics.** `GET /metrics` (same key as `/v1`) serves Prometheus text:
 `kiro_gateway_turns_total{mode,engine,model,finish}`, `kiro_gateway_turn_seconds`

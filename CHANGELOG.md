@@ -4,6 +4,22 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Dashboard: activity over the last 15 minutes to 24 hours, with charts of requests and
+  failures, response time, turn slots against the limit, and credits by model, plus response
+  time and credits per request for each model. `/v1/kiro/stats` takes `?window=<seconds>` and
+  returns the same numbers under `history`.
+
+### Changed
+
+- Dashboard: redesigned page. Repeated failures are grouped and come with a hint where there is
+  a usual fix, every chart has a table view and works from the keyboard, the layout fits narrow
+  screens, and nothing is fetched while the tab is hidden. When the gateway cannot be reached
+  the page says so and dims the old numbers.
+
 ## [0.3.1] - 2026-12-31
 
 ### Fixed

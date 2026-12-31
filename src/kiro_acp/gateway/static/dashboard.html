@@ -4,313 +4,538 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kiro Gateway</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23257de0'/%3E%3Cpath d='M11 8v16M21 8l-9 8 9 8' fill='none' stroke='white' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<script>try { document.documentElement.dataset.theme = localStorage.getItem("kiro-gateway-theme") || "light"; } catch (e) {}</script>
 <style>
   :root {
-    --bg: #f3f5f8; --panel: #ffffff; --panel-2: #f8fafc; --text: #0f172a; --muted: #64748b; --line: #e2e8f0;
-    --accent: #2563eb; --accent-soft: #dbeafe; --ok: #15803d; --ok-soft: #dcfce7; --warn: #b45309; --warn-soft: #fef3c7;
-    --bad: #b91c1c; --bad-soft: #fee2e2; --bar: #3b82f6; --bar-track: #eef2f7;
-    --shadow: 0 1px 2px rgba(15, 23, 42, .06), 0 1px 3px rgba(15, 23, 42, .04);
-    --radius: 12px;
+    color-scheme: light;
+    --page: #f9f9f9; --surface: #ffffff; --raised: #f5f5f5; --ink: #191919; --ink-2: #666666;
+    --line: rgba(11, 11, 11, .10); --grid: #e7e7e7; --axis: #c2c2c2;
+    --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --other: #a3a3a3; --range: #84b9f3;
+    --accent: #1b64be; --accent-soft: #e7f1fd; --track: #cce3fd;
+    --good: #0aac23; --warn: #fbb315; --bad: #dc3c3d; --warn-ink: #7a5200; --bad-ink: #b32425; --warn-soft: #fff5dc; --bad-soft: #fdecec;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .04); --pop: 0 6px 24px rgba(0, 0, 0, .14);
   }
   :root[data-theme="dark"] {
-    --bg: #0b0e14; --panel: #131720; --panel-2: #181d28; --text: #e5e9f0; --muted: #8b95a7; --line: #232a38;
-    --accent: #60a5fa; --accent-soft: #1e2a44; --ok: #4ade80; --ok-soft: #142a1e; --warn: #fbbf24; --warn-soft: #2f2412;
-    --bad: #f87171; --bad-soft: #341a1a; --bar: #4f7cf0; --bar-track: #1b2130;
-    --shadow: 0 1px 2px rgba(0, 0, 0, .4);
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --raised: #242424; --ink: #efefef; --ink-2: #9c9c9c;
+    --line: rgba(255, 255, 255, .10); --grid: #303030; --axis: #474747;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --other: #7a7a7a; --range: #1757ac;
+    --accent: #84b9f3; --accent-soft: #16283d; --track: #16324f;
+    --warn-ink: #fbc95a; --bad-ink: #f59a9a; --warn-soft: #33270c; --bad-soft: #3a1a1a;
+    --shadow: none; --pop: 0 6px 24px rgba(0, 0, 0, .6);
   }
   * { box-sizing: border-box; }
-  html { color-scheme: light; }
-  :root[data-theme="dark"] { color-scheme: dark; }
-  body { margin: 0; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
-  a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
-  .mono { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
-  .muted { color: var(--muted); }
+  [hidden] { display: none !important; }
+  body { margin: 0; font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--page); color: var(--ink); -webkit-font-smoothing: antialiased; }
+  :focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+  code, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; }
+  .muted { color: var(--ink-2); }
+  .sub { display: block; color: var(--ink-2); font-size: 12.5px; }
 
-  header { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); box-shadow: var(--shadow); }
-  .bar-inner { max-width: 1440px; margin: 0 auto; padding: 0 24px; height: 56px; display: flex; align-items: center; gap: 18px; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 15px; letter-spacing: -.01em; }
-  .brand .mark { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(135deg, #6366f1, #2563eb); display: grid; place-items: center; color: #fff; font-size: 13px; font-weight: 700; }
-  .brand .sub { color: var(--muted); font-weight: 450; font-size: 13px; margin-left: 2px; }
-  .status { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px 4px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); font-size: 12.5px; color: var(--muted); }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); } .dot.bad { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); } .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  .btn { font-size: 13px; line-height: 20px; padding: 5px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+  .btn:hover { background: var(--raised); }
+  .btn.quiet { border-color: transparent; background: none; color: var(--ink-2); padding: 2px 8px; }
+  .btn.quiet:hover { background: var(--raised); color: var(--ink); }
+  .btn.primary { background: var(--accent); border-color: transparent; color: var(--surface); }
+  .btn.icon { padding: 5px 7px; display: inline-flex; }
+  .btn svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .link { border: 0; background: none; padding: 0; color: var(--accent); text-align: left; }
+  .link:hover { text-decoration: underline; }
+
+  header { position: sticky; top: 0; z-index: 5; background: var(--surface); border-bottom: 1px solid var(--line); }
+  .bar { max-width: 1320px; margin: 0 auto; padding: 10px 24px; min-height: 56px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 15px; }
+  .brand svg { width: 26px; height: 26px; }
+  .brand .muted { font-weight: 400; font-size: 13px; }
+  .status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--axis); flex: none; }
+  .dot.ok { background: var(--good); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
   .spacer { flex: 1; }
-  .btn { font: inherit; font-size: 13px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
-  .btn:hover { background: var(--panel-2); }
-  .btn.icon { padding: 6px 8px; }
-  .btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   #updated { font-size: 12.5px; }
 
-  main { max-width: 1440px; margin: 0 auto; padding: 22px 24px 48px; display: grid; gap: 18px; grid-template-columns: repeat(12, 1fr); }
-  main[hidden] { display: none; }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px 18px; min-width: 0; grid-column: span 6; }
-  .panel.wide { grid-column: 1 / -1; }
-  .panel.third { grid-column: span 4; }
-  @media (max-width: 1100px) { .panel, .panel.third { grid-column: 1 / -1; } }
-  .panel-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px; }
-  .panel h2 { font-size: 12.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0; }
-  .panel .hint { font-size: 12px; color: var(--muted); }
+  main { max-width: 1320px; margin: 0 auto; padding: 24px 24px 64px; }
+  main.stale { opacity: .55; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); padding: 16px 18px; min-width: 0; grid-column: 1 / -1; }
+  .half { grid-column: span 6; } .quarter { grid-column: span 3; }
+  .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  h2 { font-size: 17px; font-weight: 650; margin: 0; letter-spacing: -.01em; }
+  h3 { font-size: 14px; font-weight: 600; margin: 0; }
+  .section { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 32px 0 14px; }
+  .label { font-size: 13px; color: var(--ink-2); }
+  .value { font-size: 26px; font-weight: 620; letter-spacing: -.02em; line-height: 1.25; overflow-wrap: anywhere; }
+  .value.small { font-size: 18px; line-height: 1.8; }
+  .hero { font-size: 48px; font-weight: 640; letter-spacing: -.03em; line-height: 1.1; }
+  .hero small { font-size: 18px; font-weight: 450; letter-spacing: 0; color: var(--ink-2); }
+  .meter { height: 8px; border-radius: 99px; background: var(--track); margin: 10px 0 8px; overflow: hidden; }
+  .meter i { display: block; height: 100%; border-radius: 99px; background: var(--s1); transition: width .3s; }
+  .meter.full { background: var(--warn-soft); } .meter.full i { background: var(--warn); }
+  .tiles { display: grid; gap: 1px; grid-template-columns: repeat(6, minmax(0, 1fr)); background: var(--line); padding: 0; overflow: hidden; margin-bottom: 16px; }
+  .tile { background: var(--surface); padding: 14px 18px; }
 
-  .gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
-  .gauge { padding: 12px 14px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--line); }
-  .gauge .v { font-size: 28px; font-weight: 650; letter-spacing: -.02em; line-height: 1.15; font-variant-numeric: tabular-nums; }
-  .gauge .l { color: var(--muted); font-size: 12px; margin-top: 2px; }
-  .gauge.accent .v { color: var(--accent); } .gauge.warn .v { color: var(--warn); } .gauge.bad .v { color: var(--bad); }
-  .settings { margin: 14px 0 0; display: flex; flex-wrap: wrap; gap: 6px 8px; }
-  .kv { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
-  .kv b { color: var(--text); font-weight: 550; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); padding: 2px; }
+  .seg button { border: 0; background: none; border-radius: 7px; padding: 4px 12px; font-size: 13px; color: var(--ink-2); }
+  .seg button:hover { color: var(--ink); }
+  .seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12.5px; color: var(--ink-2); min-height: 20px; margin-bottom: 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .key { width: 10px; height: 10px; border-radius: 3px; flex: none; display: inline-block; }
+  .key.line { height: 3px; width: 14px; border-radius: 2px; }
+  .key.limit { height: 0; width: 16px; border-radius: 0; border-top: 2px dashed var(--ink-2); }
+  .plot { position: relative; height: 208px; border-radius: 6px; }
+  .plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+  .plot text { font-size: 11.5px; fill: var(--ink-2); font-variant-numeric: tabular-nums; }
+  .plot .none { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink-2); }
+  .as-table { height: 234px; overflow: auto; }
+  #tip { position: fixed; z-index: 30; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 9px; box-shadow: var(--pop); padding: 8px 11px; font-size: 12.5px; min-width: 130px; max-width: 280px; }
+  #tip .when { color: var(--ink-2); margin-bottom: 3px; }
+  #tip .row { display: flex; align-items: center; gap: 7px; }
+  #tip b { font-weight: 640; } #tip .name { color: var(--ink-2); }
+
+  .scroll { overflow-x: auto; margin: 0 -18px -8px; padding: 0 18px; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
-  thead th { color: var(--muted); font-weight: 550; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; border-bottom: 1px solid var(--line); }
+  th { text-align: left; color: var(--ink-2); font-weight: 500; font-size: 12.5px; padding: 6px 14px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 9px 14px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
   tbody tr:last-child td { border-bottom: 0; }
-  tbody tr:hover td { background: var(--panel-2); }
-  td.num, th.num { text-align: right; }
-  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 550; border: 1px solid var(--line); background: var(--panel-2); color: var(--muted); white-space: nowrap; }
-  .pill.busy { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
-  .pill.ok, .pill.stop { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
-  .pill.error, .pill.refusal, .pill.cancelled { color: var(--bad); background: var(--bad-soft); border-color: transparent; }
-  .pill.tool_calls, .pill.harness { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+  .num { text-align: right; } th:last-child, td:last-child { padding-right: 0; }
+  .nowrap { white-space: nowrap; }
+  .path { overflow-wrap: anywhere; }
+  .msg { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 260px; max-height: 8.5em; overflow: auto; }
+  .fix { color: var(--ink-2); font-size: 12.5px; margin-top: 3px; }
+  .share { display: flex; align-items: center; gap: 10px; min-width: 130px; }
+  .share .meter { flex: 1; margin: 0; height: 6px; background: var(--raised); }
+  .share span { width: 3em; text-align: right; }
+  .name { display: inline-flex; align-items: center; gap: 8px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px; border-radius: 99px; font-size: 12.5px; background: var(--raised); white-space: nowrap; }
+  .pill.run { background: var(--accent-soft); color: var(--accent); }
+  .pill.wait { background: var(--warn-soft); color: var(--warn-ink); }
+  .pill.err { background: var(--bad-soft); color: var(--bad-ink); }
+  .empty { color: var(--ink-2); margin: 4px 0 8px; }
+  .good { color: var(--ink-2); display: flex; align-items: center; gap: 8px; margin: 4px 0 8px; }
 
-  .hist { display: grid; gap: 4px; }
-  .hist .title { display: flex; justify-content: space-between; align-items: baseline; margin: 6px 0 4px; }
-  .hist .title b { font-weight: 600; }
-  .barrow { display: grid; grid-template-columns: 62px 1fr 44px; align-items: center; gap: 10px; }
-  .track { height: 8px; background: var(--bar-track); border-radius: 999px; overflow: hidden; }
-  .fill { height: 100%; background: var(--bar); border-radius: 999px; transition: width .4s ease; }
-  .empty { color: var(--muted); font-style: italic; padding: 6px 0; }
+  details.card > summary { cursor: pointer; font-weight: 600; }
+  details.card[open] > summary { margin-bottom: 14px; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 20px 40px; }
+  dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px 24px; margin: 0; }
+  dt { font-size: 12.5px; color: var(--ink-2); } dd { margin: 0; overflow-wrap: anywhere; }
 
-  #login { display: none; max-width: 420px; margin: 80px auto; padding: 28px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); text-align: center; }
-  #login h3 { margin: 0 0 6px; font-size: 16px; }
-  #login p { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+  #login { max-width: 420px; margin: 90px auto; padding: 28px; }
+  #login p { color: var(--ink-2); margin: 6px 0 16px; }
   #login form { display: flex; gap: 8px; }
-  #login input { flex: 1; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); color: var(--text); }
-  #login input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
-  .btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
-  .btn.primary:hover { filter: brightness(1.05); }
-  #error { color: var(--bad); font-size: 13px; margin-top: 10px; min-height: 1em; }
+  #login input { flex: 1; min-width: 0; font: inherit; padding: 7px 10px; border: 1px solid var(--axis); border-radius: 8px; background: var(--surface); color: var(--ink); }
+  #error { color: var(--bad-ink); font-size: 13px; margin-top: 10px; min-height: 1.4em; }
 
-  .msg { white-space: pre-wrap; word-break: break-word; }
-  .path { word-break: break-all; }
-  #sessions, #failures, #audit { overflow-x: auto; }
-  .rowlink { cursor: pointer; }
-  #drawerBack { position: fixed; inset: 0; background: rgba(15, 23, 42, .35); display: none; z-index: 20; }
-  #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(760px, 100%); background: var(--panel); border-left: 1px solid var(--line); box-shadow: -8px 0 24px rgba(0,0,0,.15); display: none; z-index: 21; flex-direction: column; }
-  #drawer.open, #drawerBack.open { display: flex; }
-  #drawerBack.open { display: block; }
-  .drawer-head { display: flex; align-items: center; gap: 12px; padding: 14px 18px; border-bottom: 1px solid var(--line); }
-  .drawer-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
-  .drawer-body { overflow: auto; padding: 8px 18px 18px; }
-  .rec { display: grid; grid-template-columns: 84px 110px 1fr; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); align-items: start; }
-  .rec:last-child { border-bottom: 0; }
-  .rec .t { color: var(--muted); font-variant-numeric: tabular-nums; }
-  .rec pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; color: var(--muted); background: var(--panel-2); padding: 6px 8px; border-radius: 6px; max-height: 220px; overflow: auto; }
-  .rec .summary { font-weight: 500; }
+  #back { position: fixed; inset: 0; background: rgba(0, 0, 0, .4); z-index: 20; }
+  #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(760px, 100%); background: var(--surface); box-shadow: var(--pop); z-index: 21; display: flex; flex-direction: column; }
+  #drawer .top { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  #drawerBody { overflow: auto; padding: 4px 20px 24px; }
+  .rec { display: grid; grid-template-columns: 82px 1fr; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line); }
+  .rec summary { cursor: pointer; font-size: 12.5px; color: var(--ink-2); width: max-content; }
+  .rec pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: var(--raised); padding: 8px 10px; border-radius: 6px; max-height: 280px; overflow: auto; }
+
+  @media (max-width: 1000px) { .half { grid-column: 1 / -1; } .quarter { grid-column: span 6; } .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { main, .bar { padding-left: 14px; padding-right: 14px; } .quarter { grid-column: 1 / -1; } .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } #updated, #version { display: none; } .bar { gap: 8px 10px; } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
 <header>
-  <div class="bar-inner">
-    <div class="brand"><span class="mark">K</span>Kiro Gateway <span class="sub" id="version"></span></div>
-    <div class="status"><span class="dot" id="dot"></span><span id="statusText">connecting…</span></div>
+  <div class="bar">
+    <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#257de0"/><path d="M11 8v16M21 8l-9 8 9 8" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>Kiro Gateway <span class="muted" id="version"></span></div>
+    <div class="status" role="status"><span class="dot" id="dot"></span><span id="statusText">Connecting…</span></div>
     <span class="spacer"></span>
     <span class="muted" id="updated"></span>
-    <button class="btn" id="pause" title="Pause auto-refresh">Pause</button>
-    <button class="btn icon" id="theme" title="Toggle light / dark theme" aria-label="Toggle theme">
+    <button class="btn" id="pause" title="Stop or restart automatic updates">Pause</button>
+    <button class="btn icon" id="theme" aria-label="Switch between light and dark">
       <svg id="iconMoon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
-      <svg id="iconSun" viewBox="0 0 24 24" style="display:none"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/></svg>
+      <svg id="iconSun" viewBox="0 0 24 24" hidden><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/></svg>
     </button>
-    <button class="btn" id="logout" title="Forget the stored API key">Sign out</button>
+    <button class="btn" id="logout" title="Forget the API key stored in this browser" hidden>Sign out</button>
   </div>
 </header>
 
-<div id="login">
-  <h3>Connect to the gateway</h3>
-  <p>Enter the API key configured as <code>KIRO_GATEWAY_API_KEY</code>. It is stored in this browser only and sent as a bearer token to <code>/v1/kiro/stats</code>.</p>
-  <form id="loginForm"><input id="key" type="password" placeholder="Gateway API key" autocomplete="off"><button class="btn primary" type="submit">Connect</button></form>
-  <div id="error"></div>
+<div id="login" class="card" hidden>
+  <h2>Connect to the gateway</h2>
+  <p>Enter the key set as <code>KIRO_GATEWAY_API_KEY</code>. It is stored only in this browser.</p>
+  <form id="loginForm"><input id="key" type="password" aria-label="Gateway API key" placeholder="Gateway API key" autocomplete="off"><button class="btn primary" type="submit">Connect</button></form>
+  <div id="error" role="alert"></div>
 </div>
 
 <main id="main" hidden>
-  <section class="panel wide">
-    <div class="panel-head"><h2>Now</h2><span class="hint">in-memory counters since the gateway started</span></div>
-    <div class="gauges" id="gauges"></div>
-    <div class="settings" id="settingsLine"></div>
-  </section>
-  <section class="panel wide"><div class="panel-head"><h2>Live sessions</h2><span class="hint" id="sessionsHint"></span></div><div id="sessions"></div></section>
-  <section class="panel wide"><div class="panel-head"><h2>Recent failures</h2><span class="hint">errors clients received, newest first, including those sent inside a stream</span></div><div id="failures"></div></section>
-  <section class="panel"><div class="panel-head"><h2>Turns</h2><span class="hint">by mode, model and finish reason</span></div><div id="turns"></div></section>
-  <section class="panel"><div class="panel-head"><h2>Latency</h2><span class="hint">turn duration, seconds</span></div><div id="latency"></div></section>
-  <section class="panel"><div class="panel-head"><h2>Credits by model</h2><span class="hint">as metered by Kiro</span></div><div id="credits"></div></section>
-  <section class="panel"><div class="panel-head"><h2>Errors</h2><span class="hint">API errors by code</span></div><div id="errors"></div></section>
-  <section class="panel wide"><div class="panel-head"><h2>Recent sessions</h2><span class="hint">from the audit ledger; open a session for its records</span></div><div id="audit"></div></section>
+  <div class="grid" id="now"></div>
+
+  <div class="section"><h2>Activity</h2><div class="seg" id="windows" role="group" aria-label="Time range"></div><span class="muted" id="windowNote"></span></div>
+  <div class="card tiles" id="tiles"></div>
+  <div class="grid">
+    <section class="card half" data-chart="requests"><div class="head"><div><h3>Requests</h3><span class="sub" data-sub></span></div><button class="btn quiet" data-toggle>Table</button></div><div data-body></div></section>
+    <section class="card half" data-chart="time"><div class="head"><div><h3>Response time</h3><span class="sub" data-sub></span></div><button class="btn quiet" data-toggle>Table</button></div><div data-body></div></section>
+    <section class="card half" data-chart="load"><div class="head"><div><h3>Turn slots</h3><span class="sub" data-sub></span></div><button class="btn quiet" data-toggle>Table</button></div><div data-body></div></section>
+    <section class="card half" data-chart="credits"><div class="head"><div><h3>Credits by model</h3><span class="sub" data-sub></span></div><button class="btn quiet" data-toggle>Table</button></div><div data-body></div></section>
+    <section class="card"><div class="head"><h3>Models</h3></div><div class="scroll" id="models"></div></section>
+    <section class="card"><div class="head"><div><h3>Failures</h3><span class="sub">Errors sent to clients, latest first. The gateway keeps the last 50.</span></div></div><div class="scroll" id="failures"></div></section>
+  </div>
+
+  <div class="section"><h2>Sessions</h2></div>
+  <div class="grid">
+    <section class="card"><div class="head"><div><h3>Live</h3><span class="sub">Kiro processes running a turn or kept for the next one</span></div></div><div class="scroll" id="sessions"></div></section>
+    <section class="card"><div class="head"><div><h3>Recent</h3><span class="sub">Open one to see each turn, tool call and permission decision</span></div></div><div class="scroll" id="audit"></div></section>
+    <details class="card"><summary>Totals since the gateway started</summary><div class="cols" id="counters"></div></details>
+    <details class="card"><summary>Configuration</summary><dl id="config"></dl></details>
+  </div>
 </main>
 
-<div id="drawerBack"></div>
-<aside id="drawer" aria-label="Session audit records">
-  <div class="drawer-head"><h3 id="drawerTitle">Session</h3><span class="muted mono" id="drawerId"></span><span class="spacer"></span><button class="btn" id="drawerClose">Close</button></div>
-  <div class="drawer-body" id="drawerBody"></div>
+<div id="tip" hidden></div>
+<div id="back" hidden></div>
+<aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" hidden>
+  <div class="top"><div><h3 id="drawerTitle">Session</h3><span class="muted mono path" id="drawerId"></span></div><span class="spacer"></span><button class="btn" id="drawerClose">Close</button></div>
+  <div id="drawerBody"></div>
 </aside>
 
 <script>
 (function () {
   const $ = (id) => document.getElementById(id);
-  const KEY_STORE = "kiro-gateway-key", THEME_STORE = "kiro-gateway-theme";
-  let key = "", paused = false, timer = null, signedOut = false;
-  try { key = localStorage.getItem(KEY_STORE) || ""; } catch (e) {}
+  const KEY = "kiro-gateway-key", THEME = "kiro-gateway-theme", WINDOW = "kiro-gateway-window";
+  const store = {
+    get(k) { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } },
+    set(k, v) { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch (e) {} },
+  };
+  let key = store.get(KEY), span = Number(store.get(WINDOW)) || 3600;
+  let paused = false, signedOut = false, data = null, lastOk = 0;
 
-  // ---- theme (light by default, remembered per browser)
-  function applyTheme(t) {
-    document.documentElement.setAttribute("data-theme", t);
-    $("iconMoon").style.display = t === "dark" ? "none" : "";
-    $("iconSun").style.display = t === "dark" ? "" : "none";
-    try { localStorage.setItem(THEME_STORE, t); } catch (e) {}
+  // ---- text helpers. Everything from the server goes through esc() or textContent.
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+  const count = (n) => Number(n).toLocaleString();
+  const plural = (n, one, many) => `${count(n)} ${n === 1 ? one : many || one + "s"}`;
+  const credits = (n) => n === 0 ? "0" : n < 0.001 ? "<0.001" : n < 1 ? n.toFixed(3) : n < 100 ? n.toFixed(2) : count(Math.round(n));
+  const percent = (part, whole) => !whole ? "–" : part && part / whole < 0.01 ? "<1%" : Math.round(100 * part / whole) + "%";
+  function duration(s) {
+    if (s == null) return "–";
+    if (s < 0.1) return s ? "<0.1 s" : "0 s";
+    if (s < 10) return s.toFixed(1) + " s";
+    s = Math.round(s);
+    if (s < 60) return s + " s";
+    if (s < 3600) return Math.floor(s / 60) + " min" + (s < 600 && s % 60 ? ` ${s % 60} s` : "");
+    if (s < 172800) return Math.floor(s / 3600) + " h" + (Math.floor(s % 3600 / 60) ? ` ${Math.floor(s % 3600 / 60)} min` : "");
+    return Math.floor(s / 86400) + " days";
   }
-  let theme = "light";
-  try { theme = localStorage.getItem(THEME_STORE) || "light"; } catch (e) {}
-  applyTheme(theme);
-  $("theme").addEventListener("click", () => applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark"));
-
-  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-  const fmtDur = (s) => s == null ? "" : s < 60 ? s.toFixed(0) + "s" : s < 3600 ? (s/60).toFixed(1) + "m" : (s/3600).toFixed(1) + "h";
-  const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString();
-  const shortId = (id) => { const s = String(id); return s.length > 22 ? s.slice(0, 14) + "…" + s.slice(-6) : s; };
-
-  function table(headers, rows, numeric) {
-    if (!rows.length) return '<p class="empty">Nothing yet.</p>';
-    const cls = (i) => (numeric && numeric.includes(i)) ? ' class="num"' : "";
-    const h = headers.map((x, i) => `<th${cls(i)}>${esc(x)}</th>`).join("");
-    const b = rows.map(r => "<tr>" + r.map((c, i) => `<td${cls(i)}>${c}</td>`).join("") + "</tr>").join("");
-    return `<table><thead><tr>${h}</tr></thead><tbody>${b}</tbody></table>`;
+  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const full = (t) => new Date(t * 1000).toLocaleString();
+  function ago(t) {
+    const s = Math.max(0, data.time - t);
+    return s < 5 ? "just now" : (s < 60 ? Math.round(s) + " s" : s < 3600 ? Math.round(s / 60) + " min" : s < 86400 ? Math.round(s / 3600) + " h" : plural(Math.round(s / 86400), "day")) + " ago";
   }
-  const kv = (k, v) => `<span class="kv">${esc(k)} <b>${esc(v)}</b></span>`;
+  const rangeName = (w) => w < 3600 ? w / 60 + " min" : plural(w / 3600, "hour");
+  const shortId = (id) => { id = String(id); return id.length > 20 ? id.slice(0, 13) + "…" + id.slice(-4) : id; };
+  // Unchanged parts are left alone so selections, scrolling and focus survive a refresh.
+  const shown = new Map();
+  function put(el, html) { if (shown.get(el) !== html) { shown.set(el, html); el.innerHTML = html; return true; } return false; }
 
-  function render(d) {
-    const h = d.health, g = d.gauges, m = d.metrics, s = d.settings;
-    $("dot").className = "dot " + (h.status === "ok" ? "ok" : "warn");
-    $("statusText").textContent = h.status === "ok" ? "Healthy" : h.status;
-    $("version").textContent = "v" + h.version;
-    $("updated").textContent = "Updated " + fmtTime(d.time);
-
-    const totalTurns = m.turns.reduce((a, r) => a + r.value, 0);
-    const totalCredits = m.credits.reduce((a, r) => a + r.value, 0);
-    const totalErrors = m.errors.reduce((a, r) => a + r.value, 0);
-    const reuse = Object.fromEntries(m.session_reuse.map(r => [r.reused, r.value]));
-    const reusePct = (reuse.true || 0) + (reuse.false || 0) ? Math.round(100 * (reuse.true || 0) / ((reuse.true || 0) + (reuse.false || 0))) + "%" : "–";
-    const gauges = [
-      ["Active turns", g.active_turns, g.active_turns ? "accent" : ""],
-      ["Free slots", g.queue_slots_free, g.queue_slots_free === 0 ? "warn" : ""],
-      ["Waiting for a slot", g.waiting_turns, g.waiting_turns ? "warn" : ""],
-      ["Live sessions", g.live_sessions, ""], ["Models", g.models_cached, ""],
-      ["Turns", totalTurns, ""], ["Credits", totalCredits.toFixed(3), ""],
-      ["Errors", totalErrors, totalErrors ? "bad" : ""], ["Session reuse", reusePct, ""],
-      ["Recovered turns", m.retries.reduce((a, r) => a + r.value, 0), ""],
-    ];
-    $("gauges").innerHTML = gauges.map(([l, v, c]) => `<div class="gauge ${c}"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join("");
-    $("settingsLine").innerHTML = [
-      kv("engine", s.engine), kv("harness engine", s.harness_engine), kv("tool mode", s.tool_mode),
-      kv("permissions", s.permissions), kv("default model", s.default_model || "kiro"),
-      kv("concurrency", s.max_concurrency), kv("session pool", `${s.max_sessions} × ${fmtDur(s.session_idle_ttl)} idle`),
-      kv("workspace", s.workspace), ...(g.mcp_catalogue.length ? [kv("MCP catalogue", g.mcp_catalogue.join(", "))] : []),
-    ].join("");
-
-    $("sessionsHint").textContent = d.sessions.length ? `${d.sessions.length} Kiro process${d.sessions.length === 1 ? "" : "es"} kept for reuse` : "";
-    $("sessions").innerHTML = table(
-      ["State", "Mode", "Session", "Engine", "Model", "Agent", "Workspace", "Permissions", "Idle", "Age"],
-      d.sessions.map(x => [
-        x.busy ? '<span class="pill busy">Running</span>' : (x.pending_tools ? '<span class="pill">Awaiting tools</span>' : '<span class="pill">Idle</span>'),
-        `<span class="pill ${x.mode === "harness" ? "harness" : ""}">${esc(x.mode)}</span>`,
-        `<span class="mono" title="${esc(x.session_id)}">${esc(shortId(x.session_id))}</span>`, esc(x.engine), esc(x.model), esc(x.agent),
-        x.mode === "harness" ? '<span class="muted">scratch (client project)</span>' : `<span class="mono path">${esc(x.workspace)}</span>`,
-        x.mode === "harness" ? `<span class="muted">${esc(x.permissions)}</span>` : esc(x.permissions),
-        fmtDur(x.idle_seconds), fmtDur(x.age_seconds)]),
-      [8, 9]);
-
-    $("failures").innerHTML = table(["Time", "Code", "Status", "Where", "Model", "Message"],
-      d.failures.map(f => [fmtTime(f.time), `<span class="pill error">${esc(f.code)}</span>`, f.status,
-        `<span class="mono">${esc(f.where)}</span>`, esc(f.model), `<span class="msg">${esc(f.message)}</span>`]), [2]);
-
-    $("turns").innerHTML = table(["Mode", "Engine", "Model", "Finish", "Count"],
-      m.turns.map(r => [esc(r.mode), esc(r.engine), esc(r.model), `<span class="pill ${esc(r.finish)}">${esc(r.finish)}</span>`, r.value]), [4]);
-
-    $("latency").innerHTML = m.latency.length ? m.latency.map(l => {
-      let prev = 0;
-      const counts = l.buckets.map(b => { const n = b.count - prev; prev = b.count; return { le: b.le, n }; });
-      const max = Math.max(1, ...counts.map(c => c.n));
-      const rows = counts.map(c => `<div class="barrow"><span class="muted mono">≤ ${c.le}s</span><div class="track"><div class="fill" style="width:${Math.round(100 * c.n / max)}%"></div></div><span class="num mono">${c.n}</span></div>`).join("");
-      return `<div class="hist"><div class="title"><b>${esc(l.mode)} · ${esc(l.model)}</b><span class="muted">${l.count} turn${l.count === 1 ? "" : "s"}, mean ${l.mean}s</span></div>${rows}</div>`;
-    }).join("") : '<p class="empty">Nothing yet.</p>';
-
-    $("credits").innerHTML = table(["Model", "Credits"], m.credits.map(r => [esc(r.model), r.value.toFixed(4)]), [1]);
-    $("errors").innerHTML = table(["Code", "Status", "Count"], m.errors.map(r => [`<span class="mono">${esc(r.code)}</span>`, r.status, r.value]), [1, 2]);
-    $("audit").innerHTML = table(["Session", "Last activity", "Records", "Activity"],
-      d.audit.slice().reverse().map(a => [
-        `<a class="mono rowlink" data-session="${esc(a.session_id)}" title="${esc(a.session_id)}">${esc(shortId(a.session_id))}</a>`,
-        a.updated ? fmtTime(a.updated) : "", a.records,
-        Object.entries(a.kinds).map(([k, v]) => `<span class="pill">${esc(k)} ${v}</span>`).join(" ")]), [2]);
-    $("audit").querySelectorAll(".rowlink").forEach(el => el.addEventListener("click", () => openSession(el.dataset.session)));
+  function table(headers, rows, numeric = []) {
+    const cls = (i) => numeric.includes(i) ? ' class="num"' : "";
+    return `<table><thead><tr>${headers.map((h, i) => `<th scope="col"${cls(i)}>${esc(h)}</th>`).join("")}</tr></thead><tbody>` +
+      rows.map((r) => `<tr>${r.map((c, i) => `<td${cls(i)}>${c}</td>`).join("")}</tr>`).join("") + "</tbody></table>";
   }
 
-  // ---- audit drawer: records fetched with the key, rendered in-page
-  const KIND_CLASS = { stall: "busy", turn_end: "", permission: "", tool_call: "tool_calls", harness_tool_call: "tool_calls", tool_result: "" };
+  // ---- charts
+  const slotColor = (slot) => slot < 7 ? `var(--s${slot + 1})` : "var(--other)";
+  // The top of an axis: a round number whose half is round too.
+  function niceMax(v, seconds) {
+    if (v <= 0) return 1;
+    const p = 10 ** Math.floor(Math.log10(v)), steps = (p === 1 ? [1, 2, 3, 4, 6, 8, 10] : [1, 1.2, 1.6, 2, 3, 4, 6, 8, 10]).map((m) => m * p);
+    return (seconds && v > 10 ? [20, 30, 40, 60, 80, 120, 180, 240, 360, 600, 960, 1200, 1800, 2400, 3600, 7200] : steps).find((m) => m >= v * 0.999) || Math.ceil(v / 7200) * 7200;
+  }
+  const charts = {};
+  document.querySelectorAll("[data-chart]").forEach((card) => {
+    const c = charts[card.dataset.chart] = { card, body: card.querySelector("[data-body]"), at: null, asTable: false };
+    card.querySelector("[data-toggle]").addEventListener("click", (e) => {
+      c.asTable = !c.asTable; e.target.textContent = c.asTable ? "Chart" : "Table"; drawCharts();
+    });
+  });
+
+  function draw(name, spec) {
+    const c = charts[name], pts = data.history.points;
+    c.spec = spec;
+    c.card.querySelector("[data-sub]").textContent = spec.sub;
+    const values = pts.map((p) => spec.series.map((s) => s.value(p)));
+    const heights = spec.heights ? pts.map(spec.heights) : values;
+    const active = values.some((v) => v.some((x) => x));
+    if (c.asTable) {
+      const rows = pts.map((p, i) => [clock(p.time), ...values[i].map((v) => v == null ? "–" : esc(spec.format(v)))]).filter((_, i) => values[i].some((x) => x)).reverse();
+      c.plot = null;
+      put(c.body, `<div class="as-table">${rows.length ? table(["Time", ...spec.series.map((s) => s.name)], rows, spec.series.map((_, i) => i + 1)) : `<p class="empty">${esc(spec.none)}</p>`}</div>`);
+      return;
+    }
+    const legend = spec.series.length > 1 && (active || spec.limit) ? spec.series.map((s) => `<span><i class="key" style="background:${s.color}"></i>${esc(s.name)}</span>`).join("") + (spec.limit ? `<span><i class="key limit"></i>${esc(spec.limitName)}</span>` : "") : "";
+    const W = Math.max(240, c.body.clientWidth), H = 208, L = 44, R = 10, T = 12, B = 24;
+    const top = niceMax(Math.max(spec.limit || 0, ...heights.map((v) => v.reduce((a, n) => a + (n || 0), 0))), spec.seconds);
+    const x = (i) => L + (W - L - R) * (i + .5) / pts.length, y = (v) => T + (H - T - B) * (1 - v / top);
+    const slot = (W - L - R) / pts.length, wide = Math.min(24, Math.max(1.5, slot - (slot > 6 ? 2 : 1)));
+    let g = "";
+    const whole = spec.whole && top < 4 ? Array.from({ length: top + 1 }, (_, i) => i) : [0, top / 2, top];
+    for (const v of active || spec.limit ? whole : [0]) g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(${v ? "--grid" : "--axis"})"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${esc(spec.tick(v))}</text>`;
+    const every = Math.ceil(pts.length / Math.max(2, Math.floor((W - L) / 110)));
+    pts.forEach((p, i) => { if ((pts.length - 1 - i) % every === 0 && x(i) > L + 20) g += `<text x="${Math.min(x(i), W - 26)}" y="${H - 5}" text-anchor="middle">${esc(clock(p.time))}</text>`; });
+    if (active || spec.limit) {
+      heights.forEach((v, i) => {
+        let base = 0;
+        const lastOne = v.reduce((a, n, k) => n ? k : a, -1);
+        v.forEach((n, k) => {
+          if (!n) return;
+          const y0 = y(base) - (base ? 2 : 0), y1 = Math.min(y(base + n), y0 - 1), h = y0 - y1, x0 = x(i) - wide / 2;
+          const r = k === lastOne ? Math.min(4, wide / 2, h) : 0;
+          g += `<path d="M${x0} ${y0}V${y1 + r}q0 ${-r} ${r} ${-r}h${wide - 2 * r}q${r} 0 ${r} ${r}V${y0}z" fill="${spec.series[k].color}"/>`;
+          base += n;
+        });
+      });
+      if (spec.limit) g += `<line x1="${L}" x2="${W - R}" y1="${y(spec.limit)}" y2="${y(spec.limit)}" stroke="var(--ink-2)" stroke-width="1.5" stroke-dasharray="6 4"/>`;
+    }
+    c.plot = { L, R, T, B, W, H, x, slot, n: pts.length, values };
+    put(c.body, `<div class="legend">${legend}</div><div class="plot" tabindex="0" role="img" aria-label="${esc(spec.aria)} Use the left and right arrow keys to read values.">` +
+      `<svg viewBox="0 0 ${W} ${H}"><rect class="cursor" y="${T}" height="${H - T - B}" width="0" fill="var(--ink)" opacity=".08"/>${g}</svg>${active ? "" : `<div class="none">${esc(spec.none)}</div>`}</div>`);
+    if (c.at != null) point(c, c.at);
+  }
+
+  // One tooltip for all charts: the pointer or arrow keys pick a time, and it lists every series.
+  function point(c, i) {
+    const p = c.plot, tip = $("tip"), el = c.body.querySelector(".plot");
+    if (!p || !el || !p.n) return;
+    c.at = i = Math.max(0, Math.min(p.n - 1, i));
+    const cursor = el.querySelector(".cursor"), w = Math.max(p.slot, 3);
+    cursor.setAttribute("x", p.x(i) - w / 2); cursor.setAttribute("width", w);
+    tip.replaceChildren();
+    const t = data.history.points[i].time, when = document.createElement("div");
+    when.className = "when"; when.textContent = data.history.step > 60 ? `${clock(t)} – ${clock(t + data.history.step)}` : clock(t);
+    tip.append(when);
+    c.spec.series.forEach((s, k) => {
+      const v = p.values[i][k];
+      if (v == null || (!v && c.spec.series.length > 3)) return;
+      const row = document.createElement("div"), mark = document.createElement("i"), b = document.createElement("b"), n = document.createElement("span");
+      row.className = "row"; mark.className = "key line"; mark.style.background = s.color; b.textContent = c.spec.format(v); n.className = "name"; n.textContent = s.name;
+      row.append(mark, b, n); tip.append(row);
+    });
+    if (c.spec.limit) { const r = document.createElement("div"); r.className = "name"; r.textContent = c.spec.limitName; tip.append(r); }
+    if (tip.childElementCount === 1) { const r = document.createElement("div"); r.className = "name"; r.textContent = "Nothing"; tip.append(r); }
+    tip.hidden = false;
+    const box = el.getBoundingClientRect(), px = box.left + p.x(i) * box.width / p.W, right = px + 14 + tip.offsetWidth < innerWidth - 8;
+    tip.style.left = Math.max(8, right ? px + 14 : px - 14 - tip.offsetWidth) + "px";
+    tip.style.top = Math.max(8, box.top + 8) + "px";
+  }
+  function unpoint(c) { c.at = null; $("tip").hidden = true; const r = c.body.querySelector(".cursor"); if (r) r.setAttribute("width", 0); }
+  Object.values(charts).forEach((c) => {
+    c.body.addEventListener("pointermove", (e) => {
+      const el = e.target.closest(".plot");
+      if (!el || !c.plot) return;
+      const box = el.getBoundingClientRect(), px = (e.clientX - box.left) * c.plot.W / box.width;
+      point(c, Math.floor((px - c.plot.L) / c.plot.slot));
+    });
+    c.body.addEventListener("pointerleave", () => unpoint(c));
+    c.body.addEventListener("focusout", () => unpoint(c));
+    c.body.addEventListener("keydown", (e) => {
+      const move = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+      if (move && c.plot) { e.preventDefault(); point(c, c.at == null ? c.plot.n - 1 : c.at + move); }
+    });
+  });
+  addEventListener("scroll", () => Object.values(charts).forEach((c) => c.at != null && unpoint(c)), { passive: true });
+  let sizing; addEventListener("resize", () => { clearTimeout(sizing); sizing = setTimeout(() => data && drawCharts(), 80); });
+
+  function drawCharts() {
+    const h = data.history, t = h.totals, range = rangeName(h.window), slots = data.settings.max_concurrency;
+    const per = h.step === 60 ? "per minute" : `per ${h.step / 60} minutes`;
+    const failed = { name: "Failed", color: "var(--bad)", value: (p) => p.failed };
+    draw("requests", { sub: `Completed and failed, ${per}`, none: "No requests in this period", whole: true, format: count, tick: (v) => Number.isInteger(v) ? count(v) : "",
+      series: [{ name: "Completed", color: "var(--s1)", value: (p) => p.completed }, failed],
+      aria: `Requests in the last ${range}: ${t.completed} completed, ${t.failed} failed.` });
+    draw("time", { sub: "From receiving a request to the end of its reply, waiting included", none: "No completed requests in this period", seconds: true, heights: (p) => [p.p50, p.p95 - p.p50], format: duration, tick: (v) => v === 0 ? "0" : v >= 120 ? Math.round(v / 6) / 10 + " min" : Number(v.toPrecision(2)) + " s",
+      series: [{ name: "Half finish within", color: "var(--s1)", value: (p) => p.p50 }, { name: "95% finish within", color: "var(--range)", value: (p) => p.p95 }],
+      aria: `Response time in the last ${range}: half finished within ${duration(t.p50)}, 95% within ${duration(t.p95)}.` });
+    const peak = Math.max(0, ...h.points.map((p) => p.active)), queue = Math.max(0, ...h.points.map((p) => p.waiting));
+    draw("load", { sub: `Most in use at once, ${per}`, none: "", whole: true, format: count, tick: (v) => Number.isInteger(v) ? count(v) : "", limit: slots, limitName: `Limit: ${plural(slots, "slot")}`,
+      series: [{ name: "In use", color: "var(--s1)", value: (p) => p.active }, { name: "Requests waiting", color: "var(--warn)", value: (p) => p.waiting }],
+      aria: `Turn slots in the last ${range}: at most ${peak} of ${slots} in use, at most ${queue} requests waiting.` });
+    const named = h.models.filter((m) => m.credits && m.slot < 7), rest = h.models.filter((m) => m.credits && m.slot >= 7).map((m) => m.model);
+    const series = named.map((m) => ({ name: m.model, color: slotColor(m.slot), value: (p) => p.credits[m.model] || 0 }));
+    if (rest.length) series.push({ name: "Other", color: "var(--other)", value: (p) => rest.reduce((a, m) => a + (p.credits[m] || 0), 0) });
+    draw("credits", { sub: `As charged by Kiro, ${per}`, none: "No credits used in this period", format: credits, tick: (v) => v === 0 ? "0" : String(Number(v.toPrecision(2))), series: series.length ? series : [{ name: "Credits", color: "var(--s1)", value: () => 0 }],
+      aria: `Credits used in the last ${range}: ${credits(t.credits)}.` });
+  }
+
+  // ---- the rest of the page
+  const HELP = {
+    busy: "Every turn slot was taken. Raise KIRO_GATEWAY_MAX_CONCURRENCY if this happens often.",
+    kiro_auth: "Kiro is not signed in or its login expired. Run kiro-cli login.",
+    kiro_unavailable: "Run kiro-acp doctor to check the Kiro CLI.",
+    kiro_connection: "The Kiro process stopped or lost its connection.",
+    kiro_stall: "Kiro sent nothing for KIRO_GATEWAY_STALL_TIMEOUT seconds.",
+    kiro_timeout: "The turn ran longer than KIRO_GATEWAY_TIMEOUT.",
+    rate_limited: "Kiro is limiting requests. Clients are told when to retry.",
+    usage_limit: "Your Kiro plan's usage limit is reached.",
+    model_not_entitled: "Your Kiro plan does not include this model.",
+    model_unavailable: "Kiro has no capacity for this model right now.",
+  };
+  function state(s) {
+    if (s.busy) return '<span class="pill run"><i class="dot" style="background:var(--s1)"></i>Running</span>';
+    return s.pending_tools ? '<span class="pill wait"><i class="dot warn"></i>Waiting for client tools</span>' : '<span class="pill"><i class="dot"></i>Idle</span>';
+  }
+  const idButton = (id) => `<button class="link mono nowrap" data-session="${esc(id)}" title="${esc(id)}">${esc(shortId(id))}</button>`;
+
+  function render() {
+    const d = data, g = d.gauges, s = d.settings, h = d.history, t = h.totals;
+    const used = s.max_concurrency - g.queue_slots_free, isFull = g.queue_slots_free <= 0;
+    const running = d.sessions.filter((x) => x.busy).length, tools = d.sessions.filter((x) => !x.busy && x.pending_tools).length, idle = d.sessions.length - running - tools;
+    $("version").textContent = d.health.version;
+    $("dot").className = "dot " + (d.health.status !== "ok" || g.waiting_turns ? "warn" : "ok");
+    $("statusText").textContent = d.health.status !== "ok" ? "Starting" : g.waiting_turns ? `All slots busy, ${g.waiting_turns} waiting` : "Healthy";
+    $("updated").textContent = "Updated " + new Date(d.time * 1000).toLocaleTimeString();
+    document.title = (used ? `(${used}) ` : "") + "Kiro Gateway";
+
+    put($("now"), `<div class="card quarter"><div class="label">Turn slots in use</div><div class="hero">${used} <small>of ${s.max_concurrency}</small></div>
+        <div class="meter${isFull ? " full" : ""}" role="meter" aria-label="Turn slots in use" aria-valuemin="0" aria-valuemax="${s.max_concurrency}" aria-valuenow="${used}"><i style="width:${100 * used / s.max_concurrency}%"></i></div>
+        <span class="sub">${g.waiting_turns ? plural(g.waiting_turns, "request") + " waiting for a slot" : "No requests waiting"}</span></div>
+      <div class="card quarter"><div class="label">Kiro sessions</div><div class="value">${d.sessions.length}</div>
+        <span class="sub">${d.sessions.length ? [running && `${running} running`, tools && `${tools} waiting for client tools`, idle && `${idle} idle`].filter(Boolean).join(", ") : "None open"}</span></div>
+      <div class="card quarter"><div class="label">Default model</div><div class="value small">${esc(s.default_model || "Chosen by Kiro")}</div>
+        <span class="sub">Used when a request names no known model. ${plural(g.models_cached, "model")} available.</span></div>
+      <div class="card quarter"><div class="label">Running for</div><div class="value">${duration(Math.floor((d.time - h.since) / 60) * 60 || d.time - h.since)}</div>
+        <span class="sub">Since ${esc(full(h.since))}</span></div>`);
+
+    put($("windows"), h.windows.map((w) => `<button data-window="${w}" aria-pressed="${w === h.window}">${rangeName(w)}</button>`).join(""));
+    $("windowNote").textContent = d.time - h.since < h.window ? "The gateway started within this period; earlier activity is not kept." : "";
+    const all = t.completed + t.failed;
+    put($("tiles"), [
+      ["Requests", count(all), all ? `${count(t.completed)} completed` : "None yet"],
+      ["Failed", (t.failed ? '<i class="dot bad" style="display:inline-block;vertical-align:middle;margin-right:8px"></i>' : "") + count(t.failed), all ? `${percent(t.failed, all)} of requests` : "–"],
+      ["Typical response time", duration(t.p50), t.p95 == null ? "–" : `95% within ${duration(t.p95)}`],
+      ["Credits", credits(t.credits), t.completed ? `${credits(t.credits / t.completed)} per request` : "–"],
+      ["Reused a session", percent(t.reused, t.completed), "Skipped a cold start"],
+      ["Retried", count(t.retried), "Failed before any output"],
+    ].map(([l, v, n]) => `<div class="tile"><div class="label">${l}</div><div class="value">${v}</div><span class="sub">${esc(n)}</span></div>`).join(""));
+    drawCharts();
+
+    put($("models"), h.models.length ? table(["Model", "Requests", "Half within", "95% within", "Credits", "Per request", "Share of credits"],
+      h.models.slice().sort((a, b) => b.credits - a.credits || b.turns - a.turns).map((m) => [
+        `<span class="name"><i class="key" style="background:${slotColor(m.slot)}"></i>${esc(m.model)}</span>`, count(m.turns), duration(m.p50), duration(m.p95), credits(m.credits), m.turns ? credits(m.credits / m.turns) : "–",
+        `<div class="share"><div class="meter"><i style="width:${t.credits ? 100 * m.credits / t.credits : 0}%"></i></div><span>${percent(m.credits, t.credits)}</span></div>`]), [1, 2, 3, 4, 5])
+      : '<p class="empty">No requests in this period.</p>');
+
+    const groups = new Map();
+    d.failures.filter((f) => f.time > d.time - h.window).forEach((f) => {
+      const id = [f.code, f.status, f.message, f.model].join("\n"), known = groups.get(id);
+      known ? known.n++ : groups.set(id, { ...f, n: 1 });
+    });
+    put($("failures"), groups.size ? table(["Last seen", "Error", "Times", "Message"], [...groups.values()].map((f) => [
+      `<span class="nowrap" title="${esc(full(f.time))}">${ago(f.time)}</span>`,
+      `<span class="pill err"><i class="dot bad"></i>${esc(f.code)}</span><span class="sub">HTTP ${esc(f.status)}${f.model ? ", " + esc(f.model) : ""}</span>`, count(f.n),
+      `<div class="msg">${esc(f.message)}</div>${HELP[f.code] ? `<div class="fix">${esc(HELP[f.code])}</div>` : ""}`]), [2])
+      : `<p class="good"><i class="dot ok"></i>No failures in the last ${h.window === 3600 ? "hour" : rangeName(h.window)}.</p>`);
+
+    put($("sessions"), d.sessions.length ? table(["State", "Model", "Mode", "Works in", "Last active", "Open for", "Session"], d.sessions.map((x) => [
+      state(x), `${esc(x.model || "–")}<span class="sub">${esc(x.agent)}</span>`,
+      `${x.mode === "harness" ? "Harness" : "Agent"}<span class="sub">Engine ${esc(x.engine)}</span>`,
+      x.mode === "harness" ? 'The client\'s project<span class="sub">The client runs the tools</span>' : `<span class="path">${esc(x.workspace)}</span><span class="sub">Permissions: ${esc(x.permissions)}</span>`,
+      `<span class="nowrap">${x.busy ? "Now" : ago(d.time - x.idle_seconds)}</span>`, `<span class="nowrap">${duration(x.age_seconds)}</span>`, idButton(x.session_id)]))
+      : '<p class="empty">No Kiro sessions are open. One starts with the next request.</p>');
+
+    put($("audit"), d.audit.length ? table(["Session", "Last activity", "What happened"], d.audit.slice().reverse().map((a) => {
+      const k = a.kinds, calls = (k.tool_call || 0) + (k.harness_tool_call || 0);
+      return [idButton(a.session_id), `<span class="nowrap" title="${esc(full(a.updated || a.created))}">${ago(a.updated || a.created)}</span>`,
+        [k.turn && plural(k.turn, "request"), calls && plural(calls, "tool call"), k.permission && plural(k.permission, "permission decision"), k.stall && plural(k.stall, "stall")].filter(Boolean).join(", ") || plural(a.records, "record")];
+    })) : '<p class="empty">No sessions yet.</p>');
+
+    const m = d.metrics, block = (title, html) => `<div><h3>${title}</h3>${html}</div>`;
+    put($("counters"), block("Turns", m.turns.length ? table(["Model", "Mode", "Ended with", "Turns"], m.turns.map((r) => [esc(r.model), `${esc(r.mode)} (${esc(r.engine)})`, esc(r.finish), count(r.value)]), [3]) : '<p class="empty">None yet.</p>') +
+      block("Average time", m.latency.length ? table(["Model", "Mode", "Turns", "Average"], m.latency.map((r) => [esc(r.model), `${esc(r.mode)} (${esc(r.engine)})`, count(r.count), duration(r.mean)]), [2, 3]) : '<p class="empty">None yet.</p>') +
+      block("Credits", m.credits.length ? table(["Model", "Credits"], m.credits.map((r) => [esc(r.model), credits(r.value)]), [1]) : '<p class="empty">None yet.</p>') +
+      block("Errors", m.errors.length ? table(["Error", "HTTP status", "Times"], m.errors.map((r) => [esc(r.code), esc(r.status), count(r.value)]), [1, 2]) : '<p class="empty">None.</p>'));
+    put($("config"), [["Engine", s.engine], ["Engine for coding harnesses", s.harness_engine], ["Client tools", s.tool_mode], ["Permissions", s.permissions], ["Turn slots", s.max_concurrency],
+      ["Sessions kept", `Up to ${s.max_sessions}, for ${duration(s.session_idle_ttl)} idle`], ["Workspace", s.workspace], ...(g.mcp_catalogue.length ? [["MCP servers", g.mcp_catalogue.join(", ")]] : [])]
+      .map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join(""));
+  }
+
+  // ---- one session's records
   function summarize(r) {
     switch (r.kind) {
-      case "turn": return `${r.mode} turn · ${r.model || ""}${r.reused ? " · reused session" : ""}`;
-      case "turn_end": return `finished: ${r.stop}${r.error ? " · " + r.error : ""}`;
-      case "tool_call": return `${r.title || r.tool || ""}`;
-      case "tool_result": return `${r.status}`;
-      case "harness_tool_call": return `client tool ${r.name}`;
-      case "permission": return `${r.decision} · ${r.title || r.tool || ""}${r.reason ? " (" + r.reason + ")" : ""}`;
-      case "stall": return `no output for ${r.seconds}s${r.tool ? " while running " + r.tool : ""}`;
-      default: return "";
+      case "turn": return ["Request", `${r.model || ""}${r.reused ? ", same session" : ""}`];
+      case "turn_end": return [r.error ? "Failed" : "Finished", r.error || String(r.stop || "").replace(/_/g, " ")];
+      case "tool_call": return ["Tool", r.title || r.tool || ""];
+      case "tool_result": return ["Tool result", r.status || ""];
+      case "harness_tool_call": return ["Client tool", r.name || ""];
+      case "permission": return ["Permission", `${r.decision || ""}: ${r.title || r.tool || ""}${r.reason ? " (" + r.reason + ")" : ""}`];
+      case "stall": return ["Stalled", `no output for ${duration(r.seconds)}${r.tool ? " while running " + r.tool : ""}`];
+      default: return [r.kind, ""];
     }
   }
-  async function openSession(id) {
-    $("drawerTitle").textContent = "Session audit"; $("drawerId").textContent = id;
+  const headers = () => key ? { Authorization: "Bearer " + key } : {};
+  let opener = null;
+  async function openSession(id, from) {
+    opener = from; $("drawerId").textContent = id;
     $("drawerBody").innerHTML = '<p class="empty">Loading…</p>';
-    $("drawer").classList.add("open"); $("drawerBack").classList.add("open");
+    $("drawer").hidden = $("back").hidden = false; $("drawerClose").focus();
     try {
-      const r = await fetch(`/v1/kiro/sessions/${encodeURIComponent(id)}/audit`, { headers: { Authorization: "Bearer " + key }, cache: "no-store" });
-      if (!r.ok) throw new Error(r.status + " " + r.statusText);
-      const data = await r.json();
-      const skip = new Set(["time", "kind"]);
-      $("drawerBody").innerHTML = (data.dropped ? `<p class="muted">${data.dropped} older record(s) were dropped by the per-session limit.</p>` : "") +
-        (data.records.length ? data.records.map(rec => {
-          const rest = Object.fromEntries(Object.entries(rec).filter(([k, v]) => !skip.has(k) && v !== null && v !== "" && v !== undefined));
-          const detail = Object.keys(rest).length ? `<pre>${esc(JSON.stringify(rest, null, 1).replace(/^\{\n|\n\}$/g, ""))}</pre>` : "";
-          return `<div class="rec"><span class="t mono">${fmtTime(rec.time)}</span><span><span class="pill ${KIND_CLASS[rec.kind] || ""}">${esc(rec.kind)}</span></span><div><div class="summary">${esc(summarize(rec))}</div>${detail}</div></div>`;
-        }).join("") : '<p class="empty">No records.</p>');
-    } catch (e) {
-      $("drawerBody").innerHTML = `<p class="empty">Could not load records: ${esc(e.message)}</p>`;
-    }
+      const r = await fetch(`/v1/kiro/sessions/${encodeURIComponent(id)}/audit`, { headers: headers(), cache: "no-store" });
+      if (!r.ok) throw new Error(r.status === 404 ? "its records are no longer kept" : `HTTP ${r.status}`);
+      const a = await r.json();
+      if ($("drawerId").textContent !== id) return;
+      $("drawerBody").innerHTML = (a.dropped ? `<p class="empty">${plural(a.dropped, "older record")} dropped to save memory.</p>` : "") + (a.records.map((rec) => {
+        const rest = Object.fromEntries(Object.entries(rec).filter(([k, v]) => k !== "time" && k !== "kind" && v !== null && v !== ""));
+        const [what, detail] = summarize(rec), bad = rec.kind === "stall" || rec.error;
+        return `<div class="rec"><span class="muted nowrap" title="${esc(full(rec.time))}">${new Date(rec.time * 1000).toLocaleTimeString([], { hour12: false })}</span><div><span class="pill ${bad ? "err" : rec.kind === "turn" ? "run" : ""}">${esc(what)}</span> <span class="path">${esc(detail)}</span>` +
+          (Object.keys(rest).length ? `<details><summary>Details</summary><pre>${esc(JSON.stringify(rest, null, 2))}</pre></details>` : "") + "</div></div>";
+      }).join("") || '<p class="empty">No records.</p>');
+    } catch (e) { $("drawerBody").innerHTML = `<p class="empty">Could not load this session: ${esc(e.message)}.</p>`; }
   }
-  function closeDrawer() { $("drawer").classList.remove("open"); $("drawerBack").classList.remove("open"); }
-  $("drawerClose").addEventListener("click", closeDrawer);
-  $("drawerBack").addEventListener("click", closeDrawer);
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+  function closeDrawer() { if ($("drawer").hidden) return; $("drawer").hidden = $("back").hidden = true; if (opener && opener.isConnected) opener.focus(); }
+  $("drawerClose").addEventListener("click", closeDrawer); $("back").addEventListener("click", closeDrawer);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeDrawer();
+    if (e.key === "Tab" && !$("drawer").hidden) { // keep focus inside the open panel
+      const f = [...$("drawer").querySelectorAll("button, summary")], first = f[0], last = f[f.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); } else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  });
+  document.addEventListener("click", (e) => {
+    const id = e.target.closest("[data-session]"), w = e.target.closest("[data-window]");
+    if (id) openSession(id.dataset.session, id);
+    if (w) { span = Number(w.dataset.window); store.set(WINDOW, String(span)); refresh(); }
+  });
 
+  // ---- loading. Without a stored key, ask anyway: a gateway with no key needs none.
+  let asked = 0;
   async function refresh() {
-    if (signedOut) { showLogin(""); return; }
+    if (signedOut) return showLogin("");
+    const mine = ++asked;
     try {
-      // Without a stored key, ask anyway: a gateway with no key configured needs none.
-      const r = await fetch("/v1/kiro/stats", { headers: key ? { Authorization: "Bearer " + key } : {}, cache: "no-store" });
-      if (r.status === 401) { showLogin(key ? "That key was rejected." : ""); return; }
-      if (!r.ok) throw new Error(r.status + " " + r.statusText);
-      render(await r.json());
-      $("login").style.display = "none"; $("main").hidden = false;
+      const r = await fetch(`/v1/kiro/stats?window=${span}`, { headers: headers(), cache: "no-store" });
+      if (mine !== asked) return; // a newer request is on its way
+      if (r.status === 401) return showLogin(key ? "That key was not accepted." : "");
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      data = await r.json(); lastOk = Date.now();
+      $("login").hidden = true; $("main").hidden = false; $("main").classList.remove("stale"); $("logout").hidden = !key;
+      render();
     } catch (e) {
-      $("dot").className = "dot bad"; $("statusText").textContent = "Unreachable: " + e.message;
+      if (mine !== asked) return;
+      if (lastOk && e instanceof TypeError === false && !/^HTTP/.test(e.message)) console.error(e);
+      $("dot").className = "dot bad"; $("main").classList.add("stale");
+      $("statusText").textContent = "Cannot reach the gateway" + (lastOk ? `, showing ${new Date(lastOk).toLocaleTimeString()}` : "");
     }
   }
-  function showLogin(msg) { $("login").style.display = "block"; $("main").hidden = true; $("error").textContent = msg; $("dot").className = "dot"; $("statusText").textContent = "Not connected"; }
-  // While signed out there is nothing to poll, and each try would log a 401 on the gateway.
-  function poll() { if ($("login").style.display !== "block") refresh(); }
-  function schedule() { clearInterval(timer); if (!paused) timer = setInterval(poll, 4000); }
+  function showLogin(message) {
+    $("login").hidden = false; $("main").hidden = $("logout").hidden = true; $("error").textContent = message;
+    $("dot").className = "dot"; $("statusText").textContent = "Not connected"; $("updated").textContent = $("version").textContent = "";
+  }
+  // Not while signed out (each try would log a 401) or in a hidden tab.
+  const poll = () => { if (!paused && $("login").hidden && !document.hidden) refresh(); };
+  setInterval(poll, 4000); document.addEventListener("visibilitychange", poll);
 
-  $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); signedOut = false; key = $("key").value.trim(); try { localStorage.setItem(KEY_STORE, key); } catch (x) {} refresh(); });
-  $("logout").addEventListener("click", () => { signedOut = true; key = ""; try { localStorage.removeItem(KEY_STORE); } catch (x) {} showLogin(""); });
-  $("pause").addEventListener("click", () => { paused = !paused; $("pause").textContent = paused ? "Resume" : "Pause"; schedule(); });
-  refresh(); schedule();
+  function theme(t) { document.documentElement.dataset.theme = t; $("iconMoon").toggleAttribute("hidden", t === "dark"); $("iconSun").toggleAttribute("hidden", t !== "dark"); }
+  theme(document.documentElement.dataset.theme);
+  $("theme").addEventListener("click", () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; theme(t); store.set(THEME, t); });
+  $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); signedOut = false; key = $("key").value.trim(); $("key").value = ""; store.set(KEY, key); refresh(); });
+  $("logout").addEventListener("click", () => { signedOut = true; key = ""; store.set(KEY, ""); showLogin(""); });
+  $("pause").addEventListener("click", () => { paused = !paused; $("pause").textContent = paused ? "Resume" : "Pause"; poll(); });
+  refresh();
 })();
 </script>
 </body>
